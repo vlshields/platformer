@@ -42,6 +42,14 @@ Bullet :: struct {
 	alive: bool,
 }
 
+// A spark thrown off when a laser splashes against a solid tile. `life` counts
+// down; the spark is free when it reaches zero.
+Spark :: struct {
+	pos:  rl.Vector2,
+	vel:  rl.Vector2,
+	life: f32,
+}
+
 Player :: struct {
 	box:           rl.Rectangle, // collision box, in world pixels
 	vel:           rl.Vector2,
@@ -54,7 +62,9 @@ Player :: struct {
 	rifle:         rl.Texture2D,
 	aim_angle:     f32, // degrees, screen-space (0 = right, +90 = down)
 	fire_timer:    f32,
+	gun_recoil:    f32, // 0..1 rifle recoil, spikes on fire and decays
 	bullets:       [MAX_BULLETS]Bullet,
+	sparks:        [MAX_SPARKS]Spark,
 }
 
 // Rifle overlay: pivot is on the frame's center column at the gun's centerline
@@ -70,8 +80,32 @@ AIM_LIMIT :: 85.0
 
 MAX_BULLETS :: 64
 BULLET_SPEED :: 460.0
-BULLET_RADIUS :: 1.5
 FIRE_COOLDOWN :: 0.14 // seconds between shots
+
+// Each shot kicks the rifle: a normalized 0..1 recoil that spikes to 1 on fire
+// and decays, driving a barrel-ward pushback and an upward muzzle climb in draw.
+GUN_RECOIL_KICK :: 3.0 // peak pushback along the barrel, world px
+GUN_RECOIL_ANGLE :: 11.0 // peak muzzle climb, degrees
+GUN_RECOIL_DAMP :: 16.0 // higher == recoil settles faster
+
+// Bullets render as glowing laser streaks (raylib has no particle system, so we
+// draw a beam with line primitives): a translucent outer glow over a hot core.
+LASER_LEN :: 9.0 // streak length trailing the bullet, world px
+LASER_CORE_W :: 1.6
+LASER_GLOW_W :: 3.5
+LASER_GLOW_COLOR :: rl.Color{255, 90, 40, 90}
+LASER_CORE_COLOR :: rl.Color{255, 230, 140, 255}
+
+// Impact sparks: a quick burst sprayed back off the tile a laser hits.
+MAX_SPARKS :: 128
+SPARKS_PER_HIT :: 6
+SPARK_SPEED :: 130.0 // px/s, scaled by a random 0.4..1.0 per spark
+SPARK_LIFE :: 0.35 // seconds, scaled by a random 0.6..1.0 per spark
+SPARK_SPREAD :: 60 // degrees either side of the rebound direction
+SPARK_GRAVITY :: 420.0 // px/s^2, so sparks arc downward as they fade
+
+// While the landing crouch plays, the rifle dips with the body and eases back up.
+RIFLE_LAND_DROP :: 4.0 // peak downward offset, world px
 
 player_init :: proc(p: ^Player, spawn: rl.Vector2) {
 	p.anims[.Idle] = {rl.LoadTexture("assets/sprites/player/player_idle.png"), 8, 8, true}
@@ -133,6 +167,9 @@ player_update :: proc(p: ^Player, tm: Tilemap, camera: rl.Camera2D, dt: f32) {
 	player_move_and_collide(p, tm, dt)
 	player_clamp_to_map(p, tm)
 
+	// Rifle recoil bleeds toward zero so each shot's kick is a brief snap.
+	p.gun_recoil = math.lerp(p.gun_recoil, f32(0), min(GUN_RECOIL_DAMP * dt, 1))
+
 	// Walking off a ledge spends the ground jump, leaving just the air jump.
 	if ground_at_start && !p.on_ground && !jumped {
 		p.jumps_left = min(p.jumps_left, MAX_JUMPS - 1)
@@ -181,13 +218,26 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, camera: rl.Camera2D,
 	player_update_bullets(p, tm, dt)
 }
 
-// World-space rifle pivot: the gun's centerline at the player's hands.
+// World-space rifle pivot: the gun's centerline at the player's hands. During the
+// landing crouch the pivot dips so the gun rides down with the compressed sprite.
 @(private = "file")
 player_rifle_pivot :: proc(p: Player) -> rl.Vector2 {
 	return {
 		p.box.x - HITBOX_OFFSET_X + RIFLE_PIVOT_X,
-		p.box.y - HITBOX_OFFSET_Y + RIFLE_PIVOT_Y,
+		p.box.y - HITBOX_OFFSET_Y + RIFLE_PIVOT_Y + player_rifle_land_drop(p),
 	}
+}
+
+// Downward rifle offset over the landing animation: a single ease-in/out dip
+// (sine bump) that mirrors the body compressing on impact and springing back.
+@(private = "file")
+player_rifle_land_drop :: proc(p: Player) -> f32 {
+	if !player_land_active(p) {
+		return 0
+	}
+	land := p.anims[.Land]
+	t := p.anim_time / (f32(land.frames) / land.fps) // 0..1 across the anim
+	return RIFLE_LAND_DROP * math.sin(t * math.PI)
 }
 
 @(private = "file")
@@ -195,6 +245,7 @@ player_fire :: proc(p: ^Player) {
 	rad := math.to_radians(p.aim_angle)
 	dir := rl.Vector2{math.cos(rad), math.sin(rad)}
 	muzzle := player_rifle_pivot(p^) + dir * RIFLE_BARREL_LEN
+	p.gun_recoil = 1 // full kick this shot; decays over the next frames
 	for &b in p.bullets {
 		if !b.alive {
 			b = {pos = muzzle, vel = dir * BULLET_SPEED, alive = true}
@@ -214,13 +265,49 @@ player_update_bullets :: proc(p: ^Player, tm: Tilemap, dt: f32) {
 		b.pos += b.vel * dt
 		tx := tile_floor(b.pos.x, f32(tm.tile_w))
 		ty := tile_floor(b.pos.y, f32(tm.tile_h))
-		if b.pos.x < 0 ||
-		   b.pos.y < 0 ||
-		   b.pos.x > map_w ||
-		   b.pos.y > map_h ||
-		   tilemap_is_solid(tm, tx, ty) {
+		if tilemap_is_solid(tm, tx, ty) {
+			spawn_impact_sparks(p, b.pos, b.vel)
+			b.alive = false
+		} else if b.pos.x < 0 || b.pos.y < 0 || b.pos.x > map_w || b.pos.y > map_h {
 			b.alive = false
 		}
+	}
+	player_update_sparks(p, dt)
+}
+
+// Throw a fan of sparks back off the surface, centered on the laser's rebound
+// (the reverse of its travel) and spread to either side.
+@(private = "file")
+spawn_impact_sparks :: proc(p: ^Player, at, incoming: rl.Vector2) {
+	base := math.atan2(-incoming.y, -incoming.x) // rebound direction, radians
+	spawned := 0
+	for &s in p.sparks {
+		if s.life > 0 {
+			continue
+		}
+		ang := base + math.to_radians(f32(rl.GetRandomValue(-SPARK_SPREAD, SPARK_SPREAD)))
+		spd := SPARK_SPEED * f32(rl.GetRandomValue(40, 100)) / 100
+		s = {
+			pos  = at,
+			vel  = {math.cos(ang), math.sin(ang)} * spd,
+			life = SPARK_LIFE * f32(rl.GetRandomValue(60, 100)) / 100,
+		}
+		spawned += 1
+		if spawned >= SPARKS_PER_HIT {
+			break
+		}
+	}
+}
+
+@(private = "file")
+player_update_sparks :: proc(p: ^Player, dt: f32) {
+	for &s in p.sparks {
+		if s.life <= 0 {
+			continue
+		}
+		s.life -= dt
+		s.vel.y += SPARK_GRAVITY * dt
+		s.pos += s.vel * dt
 	}
 }
 
@@ -266,15 +353,43 @@ player_draw :: proc(p: Player) {
 		RIFLE_PIVOT_X,
 		p.facing_left ? FRAME_SIZE - RIFLE_PIVOT_Y : RIFLE_PIVOT_Y,
 	}
+	// Recoil: shove the gun back along its barrel and tip the muzzle up. The climb
+	// flips sign with facing so the muzzle rises (not dips) on either side.
+	rad := math.to_radians(p.aim_angle)
+	back := rl.Vector2{math.cos(rad), math.sin(rad)} * (-GUN_RECOIL_KICK * p.gun_recoil)
+	climb := (p.facing_left ? GUN_RECOIL_ANGLE : -GUN_RECOIL_ANGLE) * p.gun_recoil
 	pivot := player_rifle_pivot(p)
-	rdst := rl.Rectangle{pivot.x, pivot.y, FRAME_SIZE, FRAME_SIZE}
-	rl.DrawTexturePro(p.rifle, rsrc, rdst, rorigin, p.aim_angle, rl.WHITE)
+	rdst := rl.Rectangle{pivot.x + back.x, pivot.y + back.y, FRAME_SIZE, FRAME_SIZE}
+	rl.DrawTexturePro(p.rifle, rsrc, rdst, rorigin, p.aim_angle + climb, rl.WHITE)
 
 	for b in p.bullets {
 		if b.alive {
-			rl.DrawCircleV(b.pos, BULLET_RADIUS, rl.YELLOW)
+			draw_bullet_laser(b)
 		}
 	}
+
+	// Impact sparks fade and shrink as their life runs out.
+	for s in p.sparks {
+		if s.life <= 0 {
+			continue
+		}
+		t := clamp(s.life / SPARK_LIFE, 0, 1)
+		color := LASER_CORE_COLOR
+		color.a = u8(255 * t)
+		rl.DrawCircleV(s.pos, 0.6 + t, color)
+	}
+}
+
+// A laser bolt: a hot core line wrapped in a translucent glow, capped with a
+// bright muzzle-side dot. Bullets fly at a fixed speed, so the unit direction is
+// just the velocity over that speed.
+@(private = "file")
+draw_bullet_laser :: proc(b: Bullet) {
+	dir := b.vel / BULLET_SPEED
+	tail := b.pos - dir * LASER_LEN
+	rl.DrawLineEx(tail, b.pos, LASER_GLOW_W, LASER_GLOW_COLOR)
+	rl.DrawLineEx(tail, b.pos, LASER_CORE_W, LASER_CORE_COLOR)
+	rl.DrawCircleV(b.pos, LASER_CORE_W, rl.WHITE)
 }
 
 player_center :: proc(p: Player) -> rl.Vector2 {
