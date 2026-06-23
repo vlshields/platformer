@@ -21,6 +21,9 @@ MAX_FALL_SPEED :: 600.0
 MAX_JUMPS :: 2 // ground jump + one air (double) jump
 LAND_MIN_SPEED :: 200.0 // impact speed below which we skip the landing recovery
 
+PLAYER_MAX_HP :: 70
+BULLET_DAMAGE :: 3 // each laser bolt's bite out of an enemy's health
+
 // Dash: a brief horizontal burst that grants invulnerability for its whole
 // duration, then locks out behind a cooldown. The dash is flat -- gravity is
 // suspended while it runs -- so it reads as a clean lunge in air or on ground.
@@ -69,6 +72,9 @@ Afterimage :: struct {
 
 Player :: struct {
 	box:           rl.Rectangle, // collision box, in world pixels
+	spawn:         rl.Vector2, // respawn point (feet), in world pixels
+	hp:            int,
+	burn_tick:     f32, // counts down between flamethrower damage ticks
 	vel:           rl.Vector2,
 	on_ground:     bool,
 	facing_left:   bool,
@@ -147,8 +153,59 @@ player_init :: proc(p: ^Player, spawn: rl.Vector2) {
 	p.rifle = rl.LoadTexture("assets/sprites/player/player_rifle.png")
 
 	// Spawn point is a Tiled "point": place the box so its feet rest there.
+	p.spawn = spawn
 	p.box = {spawn.x - HITBOX_W / 2, spawn.y - HITBOX_H, HITBOX_W, HITBOX_H}
+	p.hp = PLAYER_MAX_HP
 	p.state = .Idle
+}
+
+// Restore the player to a clean starting state at the spawn point: full health,
+// no in-flight bullets/sparks/trail, all timers cleared. Used to (re)start a run.
+player_reset :: proc(p: ^Player) {
+	p.box = {p.spawn.x - HITBOX_W / 2, p.spawn.y - HITBOX_H, HITBOX_W, HITBOX_H}
+	p.vel = {}
+	p.hp = PLAYER_MAX_HP
+	p.burn_tick = 0
+	p.state = .Idle
+	p.jumps_left = MAX_JUMPS
+	p.fire_timer = 0
+	p.gun_recoil = 0
+	p.dash_timer = 0
+	p.dash_cooldown = 0
+	p.invuln_timer = 0
+	p.afterimage_t = 0
+	p.bullets = {}
+	p.sparks = {}
+	p.afterimages = {}
+}
+
+// Take a hit. Damage is ignored while invulnerable (e.g. mid-dash). HP only ever
+// clamps down to zero here; the game-over check in update() acts on the death.
+player_damage :: proc(p: ^Player, amount: int) {
+	if player_is_invulnerable(p^) {
+		return
+	}
+	p.hp = max(0, p.hp - amount)
+}
+
+player_is_dead :: proc(p: Player) -> bool {
+	return p.hp <= 0
+}
+
+// Apply standing-in-fire damage. While burning (and not shielded), tick a fixed
+// bite of damage at a steady interval rather than every frame, so DPS is stable
+// regardless of framerate. The timer resets out of the fire so re-entry stings
+// immediately.
+player_apply_burn :: proc(p: ^Player, burning: bool, dt: f32) {
+	if !burning || player_is_invulnerable(p^) {
+		p.burn_tick = 0
+		return
+	}
+	p.burn_tick -= dt
+	if p.burn_tick <= 0 {
+		player_damage(p, HELLBOT_FLAME_TICK_DAMAGE)
+		p.burn_tick = HELLBOT_FLAME_TICK_INTERVAL
+	}
 }
 
 player_destroy :: proc(p: ^Player) {
@@ -158,7 +215,7 @@ player_destroy :: proc(p: ^Player) {
 	rl.UnloadTexture(p.rifle)
 }
 
-player_update :: proc(p: ^Player, tm: Tilemap, camera: rl.Camera2D, dt: f32) {
+player_update :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, camera: rl.Camera2D, dt: f32) {
 	ground_at_start := p.on_ground
 	if ground_at_start {
 		p.jumps_left = MAX_JUMPS
@@ -232,7 +289,7 @@ player_update :: proc(p: ^Player, tm: Tilemap, camera: rl.Camera2D, dt: f32) {
 	}
 
 	player_update_trail(p, dashing, dt)
-	player_update_aim_and_fire(p, tm, camera, dt)
+	player_update_aim_and_fire(p, tm, hellbots, camera, dt)
 }
 
 // Advance dash and invulnerability timers and start a new dash on key press.
@@ -307,7 +364,7 @@ spawn_afterimage :: proc(p: ^Player) {
 }
 
 @(private = "file")
-player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, camera: rl.Camera2D, dt: f32) {
+player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, camera: rl.Camera2D, dt: f32) {
 	p.fire_timer -= dt
 
 	pivot := player_rifle_pivot(p^)
@@ -333,7 +390,7 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, camera: rl.Camera2D,
 		p.fire_timer = FIRE_COOLDOWN
 	}
 
-	player_update_bullets(p, tm, dt)
+	player_update_bullets(p, tm, hellbots, dt)
 }
 
 // World-space rifle pivot: the gun's centerline at the player's hands. During the
@@ -373,7 +430,7 @@ player_fire :: proc(p: ^Player) {
 }
 
 @(private = "file")
-player_update_bullets :: proc(p: ^Player, tm: Tilemap, dt: f32) {
+player_update_bullets :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, dt: f32) {
 	map_w := tilemap_pixel_width(tm)
 	map_h := tilemap_pixel_height(tm)
 	for &b in p.bullets {
@@ -381,6 +438,11 @@ player_update_bullets :: proc(p: ^Player, tm: Tilemap, dt: f32) {
 			continue
 		}
 		b.pos += b.vel * dt
+		if bullet_hits_hellbot(b, hellbots) {
+			spawn_impact_sparks(p, b.pos, b.vel)
+			b.alive = false
+			continue
+		}
 		tx := tile_floor(b.pos.x, f32(tm.tile_w))
 		ty := tile_floor(b.pos.y, f32(tm.tile_h))
 		if tilemap_is_solid(tm, tx, ty) {
@@ -391,6 +453,21 @@ player_update_bullets :: proc(p: ^Player, tm: Tilemap, dt: f32) {
 		}
 	}
 	player_update_sparks(p, dt)
+}
+
+// Test a bullet against every live hellbot, damaging the first one it strikes.
+@(private = "file")
+bullet_hits_hellbot :: proc(b: Bullet, hellbots: []Hellbot) -> bool {
+	for &hb in hellbots {
+		if !hb.active || hb.state == .Dead {
+			continue
+		}
+		if rl.CheckCollisionPointRec(b.pos, hb.box) {
+			hellbot_damage(&hb, BULLET_DAMAGE)
+			return true
+		}
+	}
+	return false
 }
 
 // Throw a fan of sparks back off the surface, centered on the laser's rebound
@@ -575,9 +652,8 @@ player_move_and_collide :: proc(p: ^Player, tm: Tilemap, dt: f32) {
 player_clamp_to_map :: proc(p: ^Player, tm: Tilemap) {
 	p.box.x = clamp(p.box.x, 0, tilemap_pixel_width(tm) - p.box.width)
 	if p.box.y > tilemap_pixel_height(tm) {
-		// Fell out of the world: respawn.
-		p.box = {tm.spawn.x - HITBOX_W / 2, tm.spawn.y - HITBOX_H, HITBOX_W, HITBOX_H}
-		p.vel = {}
+		// Fell out of the world: that counts as a death.
+		p.hp = 0
 	}
 }
 

@@ -1,8 +1,40 @@
 package game
 
 import "core:math"
+import "core:strings"
 import rl "vendor:raylib"
 import rlgl "vendor:raylib/rlgl"
+
+// Hit-flash fragment shader: blends the sprite toward solid white by `flash`
+// (0..1), keeping the original alpha so only the lit silhouette flashes. Desktop
+// builds run GLSL 330; the web (GLES) build needs the #version 100 variant.
+when ODIN_OS == .JS {
+	HELLBOT_FLASH_FS :: `#version 100
+precision mediump float;
+varying vec2 fragTexCoord;
+varying vec4 fragColor;
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+uniform float flash;
+void main() {
+	vec4 texel = texture2D(texture0, fragTexCoord) * colDiffuse * fragColor;
+	gl_FragColor = vec4(mix(texel.rgb, vec3(1.0), flash), texel.a);
+}
+`
+} else {
+	HELLBOT_FLASH_FS :: `#version 330
+in vec2 fragTexCoord;
+in vec4 fragColor;
+out vec4 finalColor;
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+uniform float flash;
+void main() {
+	vec4 texel = texture(texture0, fragTexCoord) * colDiffuse * fragColor;
+	finalColor = vec4(mix(texel.rgb, vec3(1.0), flash), texel.a);
+}
+`
+}
 
 // The Hellbot: a mid-range pursuer. Once it spots the player it closes to a
 // preferred firing distance (~200px, jittered per spawn so a pack doesn't stack
@@ -49,10 +81,24 @@ HELLBOT_FLAME_SIZE :: 6.0
 HELLBOT_FLAME_BUOYANCY :: 50.0 // px/s^2 upward drift
 HELLBOT_FLAME_DRAG :: 0.5 // velocity damping per second
 
+// Combat. Flame damage is decoupled from the particles for performance: rather
+// than test the hundreds of cosmetic embers, we test the player once against an
+// analytic cone (muzzle + the burst's locked aim + reach + half-angle) and apply
+// tick damage while they stand in it.
+HELLBOT_MAX_HP :: 24
+HELLBOT_DEATH_FRAMES :: 15
+HELLBOT_DEATH_FPS :: 15.0
+HELLBOT_FLAME_REACH :: 210.0 // how far the damaging cone extends from the muzzle
+HELLBOT_FLAME_CONE_DEG :: 24.0 // half-angle, a touch wider than the visual spread
+HELLBOT_FLAME_TICK_DAMAGE :: 5
+HELLBOT_FLAME_TICK_INTERVAL :: 0.25 // seconds between burn ticks (~20 dps)
+HELLBOT_FLASH_TIME :: 0.12 // seconds the white hit-flash takes to fade
+
 Hellbot_State :: enum {
 	Idle, // no target acquired
 	Chase, // closing on the player
 	Attack, // planted and spraying flame
+	Dead, // playing the death animation, then removed
 }
 
 // One flamethrower ember. `max_life` is kept so draw can fade/grow it by age.
@@ -69,12 +115,16 @@ Hellbot :: struct {
 	vel:           rl.Vector2,
 	on_ground:     bool,
 	facing_left:   bool,
+	active:        bool, // false once the death animation has finished
+	hp:            int,
+	flash:         f32, // 1 on taking a hit, decays to 0 (white hit-flash)
 	state:         Hellbot_State,
 	anim_time:     f32,
 	aggro:         bool,
 	attack_range:  f32, // this bot's randomized preferred firing distance
 	attack_timer:  f32, // > 0 while a flame burst is active
 	fire_cooldown: f32, // > 0 while another burst is locked out
+	aim:           rl.Vector2, // unit aim, locked at the start of each burst
 	flames:        [HELLBOT_MAX_FLAMES]Flame,
 	flame_emit:    f32, // accumulates dt to pace particle emission
 }
@@ -82,40 +132,98 @@ Hellbot :: struct {
 // Textures are shared across every hellbot, so they live in one holder rather
 // than being reloaded per instance.
 Hellbot_Assets :: struct {
-	move:   rl.Texture2D,
-	attack: rl.Texture2D,
+	move:         rl.Texture2D,
+	attack:       rl.Texture2D,
+	death:        rl.Texture2D,
+	flash_shader: rl.Shader,
+	flash_loc:    i32, // location of the shader's `flash` uniform
 }
 
 hellbot_assets_load :: proc() -> Hellbot_Assets {
+	shader := rl.LoadShaderFromMemory(nil, strings.clone_to_cstring(HELLBOT_FLASH_FS, context.temp_allocator))
 	return {
 		move = rl.LoadTexture("assets/sprites/enemies/enemy_hellbot_move.png"),
 		attack = rl.LoadTexture("assets/sprites/enemies/enemy_hellbot_attack.png"),
+		death = rl.LoadTexture("assets/sprites/enemies/enemy_hellbot_death.png"),
+		flash_shader = shader,
+		flash_loc = rl.GetShaderLocation(shader, "flash"),
 	}
 }
 
 hellbots_spawn :: proc(spawns: []rl.Vector2, allocator := context.allocator) -> []Hellbot {
 	hbs := make([]Hellbot, len(spawns), allocator)
+	hellbots_reset(hbs, spawns)
+	return hbs
+}
+
+// (Re)initialize each bot at its spawn point: full health, idle, with a freshly
+// randomized standoff range and a desynced first shot. Used both on first spawn
+// and to restore the pack when the level restarts.
+hellbots_reset :: proc(hbs: []Hellbot, spawns: []rl.Vector2) {
 	for s, i in spawns {
+		if i >= len(hbs) {
+			break
+		}
 		jitter := f32(rl.GetRandomValue(-HELLBOT_RANGE_JITTER, HELLBOT_RANGE_JITTER))
 		hbs[i] = Hellbot {
 			// Spawn point is a Tiled "point": place the box so its feet rest there.
-			box          = {s.x - HELLBOT_HITBOX_W / 2, s.y - HELLBOT_HITBOX_H, HELLBOT_HITBOX_W, HELLBOT_HITBOX_H},
-			attack_range = HELLBOT_ATTACK_RANGE + jitter,
+			box           = {s.x - HELLBOT_HITBOX_W / 2, s.y - HELLBOT_HITBOX_H, HELLBOT_HITBOX_W, HELLBOT_HITBOX_H},
+			active        = true,
+			hp            = HELLBOT_MAX_HP,
+			attack_range  = HELLBOT_ATTACK_RANGE + jitter,
 			// Desync packs so they don't all fire on the same frame.
 			fire_cooldown = f32(rl.GetRandomValue(0, 100)) / 100 * HELLBOT_ATTACK_COOLDOWN,
-			state        = .Idle,
+			state         = .Idle,
 		}
 	}
-	return hbs
 }
 
 hellbots_destroy :: proc(hbs: []Hellbot, assets: ^Hellbot_Assets) {
 	rl.UnloadTexture(assets.move)
 	rl.UnloadTexture(assets.attack)
+	rl.UnloadTexture(assets.death)
+	rl.UnloadShader(assets.flash_shader)
 	delete(hbs)
 }
 
+// Knock `amount` off this bot's health; crossing zero kicks off the death
+// animation (which plays once, then the bot deactivates).
+hellbot_damage :: proc(hb: ^Hellbot, amount: int) {
+	if hb.state == .Dead || !hb.active {
+		return
+	}
+	hb.hp -= amount
+	hb.flash = 1 // pop the white hit-flash
+	if hb.hp <= 0 {
+		hb.hp = 0
+		hb.state = .Dead
+		hb.anim_time = 0
+		hb.attack_timer = 0 // a corpse's flame cone shouldn't keep burning
+		hb.vel.x = 0
+	}
+}
+
 hellbot_update :: proc(hb: ^Hellbot, target: rl.Vector2, tm: Tilemap, dt: f32) {
+	if !hb.active {
+		return
+	}
+
+	// The hit-flash fades regardless of state (it can fire on the killing blow).
+	hb.flash = max(0, hb.flash - dt / HELLBOT_FLASH_TIME)
+
+	// Dead: stop fighting, fall to rest, play the death clip out, then retire.
+	if hb.state == .Dead {
+		hb.vel.x = 0
+		hb.vel.y = min(hb.vel.y + HELLBOT_GRAVITY * dt, HELLBOT_MAX_FALL)
+		hb.on_ground = tilemap_move_box(&hb.box, &hb.vel, tm, dt)
+		hb.anim_time += dt
+		hellbot_update_flames(hb, dt) // let any lingering embers fade
+		if hb.anim_time >= f32(HELLBOT_DEATH_FRAMES) / HELLBOT_DEATH_FPS {
+			hb.active = false
+		}
+		return
+	}
+
 	hb.fire_cooldown = max(0, hb.fire_cooldown - dt)
 	hb.attack_timer = max(0, hb.attack_timer - dt)
 
@@ -140,6 +248,8 @@ hellbot_update :: proc(hb: ^Hellbot, target: rl.Vector2, tm: Tilemap, dt: f32) {
 				hb.attack_timer = HELLBOT_ATTACK_DURATION
 				// Lock the next burst out until this one finishes plus the reload.
 				hb.fire_cooldown = HELLBOT_ATTACK_DURATION + HELLBOT_ATTACK_COOLDOWN
+				// Lock the aim now so the stream (and its hitbox) can be sidestepped.
+				hb.aim = hellbot_aim_at(hb^, target)
 				attacking = true
 			}
 		}
@@ -160,9 +270,39 @@ hellbot_update :: proc(hb: ^Hellbot, target: rl.Vector2, tm: Tilemap, dt: f32) {
 	hb.anim_time += dt
 
 	if attacking {
-		hellbot_emit_flames(hb, target, dt)
+		hellbot_emit_flames(hb, dt)
 	}
 	hellbot_update_flames(hb, dt)
+}
+
+// Unit vector from the muzzle to the target, falling back to straight-ahead.
+@(private = "file")
+hellbot_aim_at :: proc(hb: Hellbot, target: rl.Vector2) -> rl.Vector2 {
+	d := target - hellbot_muzzle(hb)
+	len := math.sqrt(d.x * d.x + d.y * d.y)
+	if len < 0.001 {
+		return {hb.facing_left ? -1 : 1, 0}
+	}
+	return d / len
+}
+
+// True if `point` lies in this bot's damaging flame cone this frame: within reach
+// of the muzzle and inside the half-angle around the burst's locked aim. Cheap
+// enough (a length + a dot) to run per bot per frame instead of per particle.
+hellbot_flame_hits :: proc(hb: Hellbot, point: rl.Vector2) -> bool {
+	if !hb.active || hb.attack_timer <= 0 {
+		return false
+	}
+	to_pt := point - hellbot_muzzle(hb)
+	dist := math.sqrt(to_pt.x * to_pt.x + to_pt.y * to_pt.y)
+	if dist < 1 {
+		return true
+	}
+	if dist > HELLBOT_FLAME_REACH {
+		return false
+	}
+	cos_pt := (to_pt.x * hb.aim.x + to_pt.y * hb.aim.y) / dist
+	return cos_pt >= math.cos(math.to_radians(f32(HELLBOT_FLAME_CONE_DEG)))
 }
 
 @(private = "file")
@@ -176,14 +316,13 @@ hellbot_pick_state :: proc(attacking, aggro: bool) -> Hellbot_State {
 	return .Idle
 }
 
-// Spew embers from the muzzle toward the player, paced to a steady rate. The
-// cone is centered on the line to the player so the flame tracks even when the
-// player is above or below the bot.
+// Spew embers from the muzzle along the burst's locked aim, paced to a steady
+// rate. Using the locked aim (not a fresh line to the player) keeps the visual
+// stream aligned with the damage cone, so a dodge reads honestly.
 @(private = "file")
-hellbot_emit_flames :: proc(hb: ^Hellbot, target: rl.Vector2, dt: f32) {
+hellbot_emit_flames :: proc(hb: ^Hellbot, dt: f32) {
 	muzzle := hellbot_muzzle(hb^)
-	to_target := target - muzzle
-	base := math.atan2(to_target.y, to_target.x)
+	base := math.atan2(hb.aim.y, hb.aim.x)
 
 	hb.flame_emit += dt
 	interval := f32(1.0) / HELLBOT_FLAME_RATE
@@ -237,11 +376,28 @@ hellbot_update_flames :: proc(hb: ^Hellbot, dt: f32) {
 
 hellbots_draw :: proc(hbs: []Hellbot, assets: Hellbot_Assets) {
 	for hb in hbs {
-		attacking := hb.state == .Attack
-		tex := attacking ? assets.attack : assets.move
-		frames := attacking ? HELLBOT_ATTACK_FRAMES : HELLBOT_MOVE_FRAMES
-		fps: f32 = attacking ? HELLBOT_ATTACK_FPS : HELLBOT_MOVE_FPS
-		frame := int(hb.anim_time * fps) % frames
+		if !hb.active {
+			continue
+		}
+		tex: rl.Texture2D
+		frames: int
+		fps: f32
+		loop: bool
+		switch hb.state {
+		case .Dead:
+			tex, frames, fps, loop = assets.death, HELLBOT_DEATH_FRAMES, HELLBOT_DEATH_FPS, false
+		case .Attack:
+			tex, frames, fps, loop = assets.attack, HELLBOT_ATTACK_FRAMES, HELLBOT_ATTACK_FPS, true
+		case .Idle, .Chase:
+			tex, frames, fps, loop = assets.move, HELLBOT_MOVE_FRAMES, HELLBOT_MOVE_FPS, true
+		}
+
+		frame := int(hb.anim_time * fps)
+		if loop {
+			frame %= frames
+		} else {
+			frame = min(frame, frames - 1)
+		}
 
 		src := rl.Rectangle{f32(frame * HELLBOT_FRAME), 0, HELLBOT_FRAME, HELLBOT_FRAME}
 		if hb.facing_left {
@@ -253,8 +409,35 @@ hellbots_draw :: proc(hbs: []Hellbot, assets: Hellbot_Assets) {
 			HELLBOT_FRAME,
 			HELLBOT_FRAME,
 		}
-		rl.DrawTexturePro(tex, src, dst, {}, 0, rl.WHITE)
+
+		// Route a flashing bot through the hit-flash shader; the uniform must be set
+		// per bot, and Begin/EndShaderMode flush the batch so values don't bleed.
+		if hb.flash > 0 {
+			flash := hb.flash
+			rl.SetShaderValue(assets.flash_shader, assets.flash_loc, &flash, .FLOAT)
+			rl.BeginShaderMode(assets.flash_shader)
+			rl.DrawTexturePro(tex, src, dst, {}, 0, rl.WHITE)
+			rl.EndShaderMode()
+		} else {
+			rl.DrawTexturePro(tex, src, dst, {}, 0, rl.WHITE)
+		}
+
+		// A slim health bar floats above any bot that's hurt but still alive.
+		if hb.state != .Dead && hb.hp < HELLBOT_MAX_HP {
+			hellbot_draw_health(hb)
+		}
 	}
+}
+
+@(private = "file")
+hellbot_draw_health :: proc(hb: Hellbot) {
+	w: f32 = HELLBOT_FRAME
+	h: f32 = 3
+	x := hb.box.x + hb.box.width / 2 - w / 2
+	y := hb.box.y - HELLBOT_OFFSET_Y - 4
+	frac := clamp(f32(hb.hp) / HELLBOT_MAX_HP, 0, 1)
+	rl.DrawRectangleRec({x - 1, y - 1, w + 2, h + 2}, {0, 0, 0, 180})
+	rl.DrawRectangleRec({x, y, w * frac, h}, {220, 60, 40, 255})
 }
 
 // Draw every bot's flame in one additive-blended rlgl batch. Each ember is a hot
@@ -265,6 +448,9 @@ hellbots_draw_flames :: proc(hbs: []Hellbot) {
 	rlgl.SetTexture(rlgl.GetTextureIdDefault())
 	rlgl.Begin(rlgl.QUADS)
 	for hb in hbs {
+		if !hb.active {
+			continue
+		}
 		for f in hb.flames {
 			if f.life <= 0 {
 				continue

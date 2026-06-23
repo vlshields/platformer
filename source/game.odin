@@ -10,6 +10,7 @@ CAMERA_ZOOM :: 3.0
 
 Game :: struct {
 	run:            bool,
+	game_over:      bool,
 	tilemap:        Tilemap,
 	player:         Player,
 	hellbots:       []Hellbot,
@@ -43,11 +44,15 @@ init :: proc() {
 update :: proc() {
 	dt := rl.GetFrameTime()
 
-	player_update(&g.player, g.tilemap, g.camera, dt)
-	player_pos := player_center(g.player)
-	for &hb in g.hellbots {
-		hellbot_update(&hb, player_pos, g.tilemap, dt)
+	// Gameplay is frozen on the game-over screen; only the restart key is live.
+	if g.game_over {
+		if rl.IsKeyPressed(.R) || rl.IsKeyPressed(.ENTER) {
+			restart_game()
+		}
+	} else {
+		update_world(dt)
 	}
+
 	update_camera()
 
 	rl.BeginDrawing()
@@ -60,10 +65,69 @@ update :: proc() {
 	hellbots_draw_flames(g.hellbots) // additive glow, drawn last so it reads on top
 	rl.EndMode2D()
 
+	draw_hud()
+	if g.game_over {
+		draw_game_over()
+	}
 	rl.DrawFPS(10, 10)
 	rl.EndDrawing()
 
 	free_all(context.temp_allocator)
+}
+
+// Advance one frame of simulation: player, enemies, and the combat between them.
+update_world :: proc(dt: f32) {
+	player_update(&g.player, g.tilemap, g.hellbots, g.camera, dt)
+	player_pos := player_center(g.player)
+	for &hb in g.hellbots {
+		hellbot_update(&hb, player_pos, g.tilemap, dt)
+	}
+
+	// Burn the player while they stand in any bot's flame cone.
+	burning := false
+	for hb in g.hellbots {
+		if hellbot_flame_hits(hb, player_pos) {
+			burning = true
+			break
+		}
+	}
+	player_apply_burn(&g.player, burning, dt)
+
+	if player_is_dead(g.player) {
+		g.game_over = true
+	}
+}
+
+// Restore the player and the whole hellbot pack to their level-start state.
+restart_game :: proc() {
+	player_reset(&g.player)
+	hellbots_reset(g.hellbots, g.tilemap.hellbot_spawns)
+	g.game_over = false
+}
+
+// Player health bar, pinned to the top-left under the FPS counter.
+draw_hud :: proc() {
+	x, y, w, h: i32 = 10, 30, 200, 14
+	frac := clamp(f32(g.player.hp) / PLAYER_MAX_HP, 0, 1)
+	rl.DrawRectangle(x - 2, y - 2, w + 4, h + 4, {0, 0, 0, 160})
+	rl.DrawRectangle(x, y, i32(f32(w) * frac), h, {60, 200, 80, 255})
+	rl.DrawText(rl.TextFormat("HP %d/%d", i32(g.player.hp), i32(PLAYER_MAX_HP)), x + 6, y + 2, 10, rl.WHITE)
+}
+
+// Full-screen death overlay with a restart prompt.
+draw_game_over :: proc() {
+	w := rl.GetScreenWidth()
+	h := rl.GetScreenHeight()
+	rl.DrawRectangle(0, 0, w, h, {0, 0, 0, 170})
+
+	title: cstring = "YOU DIED"
+	prompt: cstring = "Press R or Enter to restart"
+	tsize: i32 = 64
+	psize: i32 = 20
+	tw := rl.MeasureText(title, tsize)
+	pw := rl.MeasureText(prompt, psize)
+	rl.DrawText(title, w / 2 - tw / 2, h / 2 - tsize, tsize, {230, 60, 50, 255})
+	rl.DrawText(prompt, w / 2 - pw / 2, h / 2 + 12, psize, rl.RAYWHITE)
 }
 
 update_camera :: proc() {
