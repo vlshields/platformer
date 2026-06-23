@@ -21,6 +21,13 @@ MAX_FALL_SPEED :: 600.0
 MAX_JUMPS :: 2 // ground jump + one air (double) jump
 LAND_MIN_SPEED :: 200.0 // impact speed below which we skip the landing recovery
 
+// Dash: a brief horizontal burst that grants invulnerability for its whole
+// duration, then locks out behind a cooldown. The dash is flat -- gravity is
+// suspended while it runs -- so it reads as a clean lunge in air or on ground.
+DASH_SPEED :: 360.0 // px/s, ~3.3x walk speed
+DASH_DURATION :: 0.18 // seconds the burst (and its i-frames) lasts
+DASH_COOLDOWN :: 1.3 // seconds before another dash is allowed
+
 Anim_State :: enum {
 	Idle,
 	Run,
@@ -50,6 +57,16 @@ Spark :: struct {
 	life: f32,
 }
 
+// A frozen echo of the player sprite, dropped along the dash path. Each one
+// fades from a cool tint to nothing over its `life`, forming the dash trail.
+Afterimage :: struct {
+	texture:     rl.Texture2D,
+	frame:       int,
+	pos:         rl.Vector2, // draw top-left, already in frame space
+	facing_left: bool,
+	life:        f32,
+}
+
 Player :: struct {
 	box:           rl.Rectangle, // collision box, in world pixels
 	vel:           rl.Vector2,
@@ -65,6 +82,12 @@ Player :: struct {
 	gun_recoil:    f32, // 0..1 rifle recoil, spikes on fire and decays
 	bullets:       [MAX_BULLETS]Bullet,
 	sparks:        [MAX_SPARKS]Spark,
+	dash_timer:    f32, // > 0 while the dash burst is active
+	dash_cooldown: f32, // > 0 while the dash is locked out
+	dash_dir:      f32, // -1 or +1, the locked direction of the active dash
+	invuln_timer:  f32, // > 0 while the player cannot take damage
+	afterimages:   [MAX_AFTERIMAGES]Afterimage,
+	afterimage_t:  f32, // counts down to the next trail echo while dashing
 }
 
 // Rifle overlay: pivot is on the frame's center column at the gun's centerline
@@ -103,6 +126,14 @@ SPARK_SPEED :: 130.0 // px/s, scaled by a random 0.4..1.0 per spark
 SPARK_LIFE :: 0.35 // seconds, scaled by a random 0.6..1.0 per spark
 SPARK_SPREAD :: 60 // degrees either side of the rebound direction
 SPARK_GRAVITY :: 420.0 // px/s^2, so sparks arc downward as they fade
+
+// Dash trail: echoes of the player sprite spaced along the lunge, each fading
+// from a cool tint to clear. Raylib has no particle system, so these are just
+// faded re-draws of the current animation frame (cf. the laser/spark code).
+MAX_AFTERIMAGES :: 24
+AFTERIMAGE_LIFE :: 0.26 // seconds an echo takes to fade out
+AFTERIMAGE_INTERVAL :: 0.02 // seconds between echoes while dashing
+AFTERIMAGE_TINT :: rl.Color{120, 200, 255, 170} // peak (cool blue) tint, scaled by life
 
 // While the landing crouch plays, the rifle dips with the body and eases back up.
 RIFLE_LAND_DROP :: 4.0 // peak downward offset, world px
@@ -146,14 +177,23 @@ player_update :: proc(p: ^Player, tm: Tilemap, camera: rl.Camera2D, dt: f32) {
 	if player_land_active(p^) {
 		dir = 0
 	}
-	p.vel.x = dir * MOVE_SPEED
-	if dir != 0 {
-		p.facing_left = dir < 0
+
+	// --- dash ---
+	dashing := player_update_dash(p, dir, dt)
+	if dashing {
+		// The dash overrides walk control: a fixed burst along its locked direction.
+		p.vel.x = p.dash_dir * DASH_SPEED
+		p.facing_left = p.dash_dir < 0
+	} else {
+		p.vel.x = dir * MOVE_SPEED
+		if dir != 0 {
+			p.facing_left = dir < 0
+		}
 	}
 
 	jump_pressed := rl.IsKeyPressed(.SPACE) || rl.IsKeyPressed(.UP) || rl.IsKeyPressed(.W)
 	jumped := false
-	if jump_pressed && p.jumps_left > 0 {
+	if jump_pressed && p.jumps_left > 0 && !dashing {
 		p.vel.y = -JUMP_SPEED
 		p.jumps_left -= 1
 		p.on_ground = false
@@ -161,7 +201,13 @@ player_update :: proc(p: ^Player, tm: Tilemap, camera: rl.Camera2D, dt: f32) {
 	}
 
 	// --- physics ---
-	p.vel.y = min(p.vel.y + GRAVITY * dt, MAX_FALL_SPEED)
+	// A dash is flat: gravity is suspended and vertical motion pinned to zero so
+	// the lunge holds a straight line in mid-air.
+	if dashing {
+		p.vel.y = 0
+	} else {
+		p.vel.y = min(p.vel.y + GRAVITY * dt, MAX_FALL_SPEED)
+	}
 	was_airborne := !p.on_ground
 	impact_speed := p.vel.y // fall speed this frame, before collision zeroes it
 	player_move_and_collide(p, tm, dt)
@@ -185,7 +231,79 @@ player_update :: proc(p: ^Player, tm: Tilemap, camera: rl.Camera2D, dt: f32) {
 		p.anim_time += dt
 	}
 
+	player_update_trail(p, dashing, dt)
 	player_update_aim_and_fire(p, tm, camera, dt)
+}
+
+// Advance dash and invulnerability timers and start a new dash on key press.
+// Returns whether the dash burst is active this frame. SHIFT dashes along the
+// movement input, or the way we face when there's no input; either way the
+// direction is locked for the whole burst.
+@(private = "file")
+player_update_dash :: proc(p: ^Player, dir, dt: f32) -> bool {
+	p.dash_cooldown = max(0, p.dash_cooldown - dt)
+	p.invuln_timer = max(0, p.invuln_timer - dt)
+	p.dash_timer = max(0, p.dash_timer - dt)
+
+	dash_pressed := rl.IsKeyPressed(.LEFT_SHIFT) || rl.IsKeyPressed(.RIGHT_SHIFT)
+	can_dash := p.dash_timer <= 0 && p.dash_cooldown <= 0 && !player_land_active(p^)
+	if dash_pressed && can_dash {
+		p.dash_dir = dir != 0 ? dir : (p.facing_left ? -1 : 1)
+		p.dash_timer = DASH_DURATION
+		p.dash_cooldown = DASH_COOLDOWN
+		p.invuln_timer = DASH_DURATION // i-frames last exactly as long as the dash
+		p.afterimage_t = 0 // drop the first echo immediately
+	}
+
+	return p.dash_timer > 0
+}
+
+// True while the player is shielded from damage (currently only during a dash).
+// There's no damage system yet; this is the hook a future one should check.
+player_is_invulnerable :: proc(p: Player) -> bool {
+	return p.invuln_timer > 0
+}
+
+// Drop fading echoes of the sprite at a fixed cadence while dashing, and age
+// every live echo toward zero.
+@(private = "file")
+player_update_trail :: proc(p: ^Player, dashing: bool, dt: f32) {
+	if dashing {
+		p.afterimage_t -= dt
+		if p.afterimage_t <= 0 {
+			spawn_afterimage(p)
+			p.afterimage_t = AFTERIMAGE_INTERVAL
+		}
+	}
+	for &a in p.afterimages {
+		if a.life > 0 {
+			a.life -= dt
+		}
+	}
+}
+
+// Capture the current sprite frame as a trail echo, reusing a dead slot or, if
+// the pool is full, overwriting the faintest (closest to gone) echo.
+@(private = "file")
+spawn_afterimage :: proc(p: ^Player) {
+	img := Afterimage {
+		texture     = p.anims[p.state].texture,
+		frame       = player_anim_frame(p^),
+		pos         = {p.box.x - HITBOX_OFFSET_X, p.box.y - HITBOX_OFFSET_Y},
+		facing_left = p.facing_left,
+		life        = AFTERIMAGE_LIFE,
+	}
+	faintest := 0
+	for &a, i in p.afterimages {
+		if a.life <= 0 {
+			a = img
+			return
+		}
+		if a.life < p.afterimages[faintest].life {
+			faintest = i
+		}
+	}
+	p.afterimages[faintest] = img
 }
 
 @(private = "file")
@@ -323,7 +441,10 @@ angle_norm :: proc(a: f32) -> f32 {
 	return r
 }
 
-player_draw :: proc(p: Player) {
+// Frame index into the current animation, honoring loop vs. one-shot clamping.
+// Shared by the draw and by trail-echo capture so they always agree.
+@(private = "file")
+player_anim_frame :: proc(p: Player) -> int {
 	anim := p.anims[p.state]
 	frame := int(p.anim_time * anim.fps)
 	if anim.loop {
@@ -331,6 +452,28 @@ player_draw :: proc(p: Player) {
 	} else {
 		frame = min(frame, anim.frames - 1)
 	}
+	return frame
+}
+
+player_draw :: proc(p: Player) {
+	// Dash trail sits behind the player so the live sprite reads on top.
+	for a in p.afterimages {
+		if a.life <= 0 {
+			continue
+		}
+		t := a.life / AFTERIMAGE_LIFE // 1 at spawn, 0 as it expires
+		asrc := rl.Rectangle{f32(a.frame * FRAME_SIZE), 0, FRAME_SIZE, FRAME_SIZE}
+		if a.facing_left {
+			asrc.width = -FRAME_SIZE
+		}
+		adst := rl.Rectangle{a.pos.x, a.pos.y, FRAME_SIZE, FRAME_SIZE}
+		tint := AFTERIMAGE_TINT
+		tint.a = u8(f32(AFTERIMAGE_TINT.a) * t)
+		rl.DrawTexturePro(a.texture, asrc, adst, {}, 0, tint)
+	}
+
+	anim := p.anims[p.state]
+	frame := player_anim_frame(p)
 
 	src := rl.Rectangle{f32(frame * FRAME_SIZE), 0, FRAME_SIZE, FRAME_SIZE}
 	if p.facing_left {
