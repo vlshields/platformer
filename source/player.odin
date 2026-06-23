@@ -14,22 +14,22 @@ HITBOX_OFFSET_X :: (FRAME_SIZE - HITBOX_W) / 2 // 9: box is horizontally centere
 HITBOX_OFFSET_Y :: FRAME_SIZE - HITBOX_H // 8: feet on the frame's bottom edge
 
 // Tuned in pixels/second; 1 world unit == 1 pixel, tiles are 16px.
-MOVE_SPEED :: 110.0
-GRAVITY :: 900.0
+MOVE_SPEED :: 250.0
+GRAVITY :: 800.0
 JUMP_SPEED :: 295.0 // ~3 tiles of jump height
 MAX_FALL_SPEED :: 600.0
 MAX_JUMPS :: 2 // ground jump + one air (double) jump
 LAND_MIN_SPEED :: 200.0 // impact speed below which we skip the landing recovery
 
-PLAYER_MAX_HP :: 70
-BULLET_DAMAGE :: 3 // each laser bolt's bite out of an enemy's health
+PLAYER_MAX_HP :: 75
+BULLET_DAMAGE :: 4 // each laser bolt's bite out of an enemy's health
 
 // Dash: a brief horizontal burst that grants invulnerability for its whole
 // duration, then locks out behind a cooldown. The dash is flat -- gravity is
 // suspended while it runs -- so it reads as a clean lunge in air or on ground.
-DASH_SPEED :: 360.0 // px/s, ~3.3x walk speed
-DASH_DURATION :: 0.18 // seconds the burst (and its i-frames) lasts
-DASH_COOLDOWN :: 1.3 // seconds before another dash is allowed
+DASH_SPEED :: 410.0 // px/s, ~3.3x walk speed
+DASH_DURATION :: 0.26 // seconds the burst (and its i-frames) lasts
+DASH_COOLDOWN :: 0.7 // seconds before another dash is allowed
 
 Anim_State :: enum {
 	Idle,

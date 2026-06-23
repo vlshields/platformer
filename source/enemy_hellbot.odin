@@ -36,12 +36,7 @@ void main() {
 `
 }
 
-// The Hellbot: a mid-range pursuer. Once it spots the player it closes to a
-// preferred firing distance (~200px, jittered per spawn so a pack doesn't stack
-// on one spot) and hoses the player with a flamethrower. The flame is a particle
-// spray drawn with rlgl in additive blend so overlapping embers glow.
-
-HELLBOT_FRAME :: 32 // sprite sheets are 32x32 frames
+HELLBOT_FRAME :: 32
 HELLBOT_HITBOX_W :: 18
 HELLBOT_HITBOX_H :: 22
 HELLBOT_OFFSET_X :: (HELLBOT_FRAME - HELLBOT_HITBOX_W) / 2 // 7: box centered in frame
@@ -61,7 +56,7 @@ HELLBOT_MAX_FALL :: 600.0
 // chase. ATTACK_RANGE is the preferred standoff distance, randomized per spawn by
 // +/- RANGE_JITTER so multiple bots fan out instead of overlapping.
 HELLBOT_SIGHT_RANGE :: 320.0
-HELLBOT_ATTACK_RANGE :: 200.0
+HELLBOT_ATTACK_RANGE :: 130.0
 HELLBOT_RANGE_JITTER :: 40 // +/- pixels
 
 // An attack is a fixed burst of flame followed by a reload. The bot plants while
