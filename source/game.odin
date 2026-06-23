@@ -9,10 +9,12 @@ WINDOW_H :: 720
 CAMERA_ZOOM :: 3.0
 
 Game :: struct {
-	run:    bool,
-	tilemap: Tilemap,
-	player: Player,
-	camera: rl.Camera2D,
+	run:            bool,
+	tilemap:        Tilemap,
+	player:         Player,
+	hellbots:       []Hellbot,
+	hellbot_assets: Hellbot_Assets,
+	camera:         rl.Camera2D,
 }
 
 g: Game
@@ -30,6 +32,9 @@ init :: proc() {
 
 	player_init(&g.player, tm.spawn)
 
+	g.hellbot_assets = hellbot_assets_load()
+	g.hellbots = hellbots_spawn(g.tilemap.hellbot_spawns)
+
 	g.camera = {
 		zoom = CAMERA_ZOOM,
 	}
@@ -39,6 +44,10 @@ update :: proc() {
 	dt := rl.GetFrameTime()
 
 	player_update(&g.player, g.tilemap, g.camera, dt)
+	player_pos := player_center(g.player)
+	for &hb in g.hellbots {
+		hellbot_update(&hb, player_pos, g.tilemap, dt)
+	}
 	update_camera()
 
 	rl.BeginDrawing()
@@ -46,7 +55,9 @@ update :: proc() {
 
 	rl.BeginMode2D(g.camera)
 	tilemap_draw(g.tilemap)
+	hellbots_draw(g.hellbots, g.hellbot_assets)
 	player_draw(g.player)
+	hellbots_draw_flames(g.hellbots) // additive glow, drawn last so it reads on top
 	rl.EndMode2D()
 
 	rl.DrawFPS(10, 10)
@@ -87,6 +98,7 @@ parent_window_size_changed :: proc(w, h: int) {
 
 shutdown :: proc() {
 	player_destroy(&g.player)
+	hellbots_destroy(g.hellbots, &g.hellbot_assets)
 	tilemap_destroy(&g.tilemap)
 	rl.CloseWindow()
 }

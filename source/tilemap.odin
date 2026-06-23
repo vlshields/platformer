@@ -2,6 +2,7 @@ package game
 
 import "core:encoding/xml"
 import "core:log"
+import "core:math"
 import "core:strconv"
 import "core:strings"
 import rl "vendor:raylib"
@@ -26,6 +27,7 @@ Tilemap :: struct {
 	layers:                []Tile_Layer,
 	solid:                 []bool, // width*height, true where a tile blocks movement
 	spawn:                 rl.Vector2, // player spawn point, in pixels
+	hellbot_spawns:        []rl.Vector2, // hellbot spawn points, in pixels
 }
 
 tilemap_load :: proc(tmx_path: string, allocator := context.allocator) -> (tm: Tilemap, ok: bool) {
@@ -91,17 +93,27 @@ tilemap_load :: proc(tmx_path: string, allocator := context.allocator) -> (tm: T
 		tm.solid = make([]bool, tile_count)
 	}
 
-	tm.spawn = parse_spawn(doc, map_id)
+	tm.spawn, tm.hellbot_spawns = parse_objects(doc, map_id)
 
 	ok = true
 	return
 }
 
+// Walk the Tiled object layer once, pulling out the player spawn point and every
+// hellbot spawn point. Each object is a Tiled "point", so its x/y is the pixel
+// position the corresponding entity's feet should rest on.
 @(private = "file")
-parse_spawn :: proc(doc: ^xml.Document, map_id: xml.Element_ID) -> rl.Vector2 {
+parse_objects :: proc(
+	doc: ^xml.Document,
+	map_id: xml.Element_ID,
+) -> (
+	player_spawn: rl.Vector2,
+	hellbots: []rl.Vector2,
+) {
+	spawns := make([dynamic]rl.Vector2)
 	group_id, has_group := xml.find_child_by_ident(doc, map_id, "objectgroup")
 	if !has_group {
-		return {}
+		return {}, spawns[:]
 	}
 	nth := 0
 	for {
@@ -111,15 +123,19 @@ parse_spawn :: proc(doc: ^xml.Document, map_id: xml.Element_ID) -> rl.Vector2 {
 		}
 		nth += 1
 		name, _ := xml.find_attribute_val_by_key(doc, obj_id, "name")
-		if name == "Player" {
-			xs, _ := xml.find_attribute_val_by_key(doc, obj_id, "x")
-			ys, _ := xml.find_attribute_val_by_key(doc, obj_id, "y")
-			x, _ := strconv.parse_f64(xs)
-			y, _ := strconv.parse_f64(ys)
-			return {f32(x), f32(y)}
+		xs, _ := xml.find_attribute_val_by_key(doc, obj_id, "x")
+		ys, _ := xml.find_attribute_val_by_key(doc, obj_id, "y")
+		x, _ := strconv.parse_f64(xs)
+		y, _ := strconv.parse_f64(ys)
+		pos := rl.Vector2{f32(x), f32(y)}
+		switch name {
+		case "Player":
+			player_spawn = pos
+		case "Enemy_Hellbot":
+			append(&spawns, pos)
 		}
 	}
-	return {}
+	return player_spawn, spawns[:]
 }
 
 tilemap_destroy :: proc(tm: ^Tilemap) {
@@ -130,6 +146,7 @@ tilemap_destroy :: proc(tm: ^Tilemap) {
 	}
 	delete(tm.layers)
 	delete(tm.solid)
+	delete(tm.hellbot_spawns)
 }
 
 tilemap_pixel_width :: proc(tm: Tilemap) -> f32 {
@@ -145,6 +162,68 @@ tilemap_is_solid :: proc(tm: Tilemap, tx, ty: int) -> bool {
 		return false
 	}
 	return tm.solid[ty * tm.width + tx]
+}
+
+// Sweep an axis-aligned box through the solid grid one axis at a time, snapping
+// it out of and zeroing velocity against any solid tile it overlaps. Returns
+// whether the box came to rest on solid ground this step. Shared by the player
+// and the enemies so everything collides against the world identically.
+tilemap_move_box :: proc(box: ^rl.Rectangle, vel: ^rl.Vector2, tm: Tilemap, dt: f32) -> (on_ground: bool) {
+	tw := f32(tm.tile_w)
+	th := f32(tm.tile_h)
+
+	// Horizontal axis.
+	box.x += vel.x * dt
+	if vel.x != 0 {
+		ty0 := tile_coord(box.y, th)
+		ty1 := tile_coord(box.y + box.height - 0.001, th)
+		for ty in ty0 ..= ty1 {
+			if vel.x > 0 {
+				tx := tile_coord(box.x + box.width - 0.001, tw)
+				if tilemap_is_solid(tm, tx, ty) {
+					box.x = f32(tx) * tw - box.width
+					vel.x = 0
+					break
+				}
+			} else {
+				tx := tile_coord(box.x, tw)
+				if tilemap_is_solid(tm, tx, ty) {
+					box.x = f32(tx + 1) * tw
+					vel.x = 0
+					break
+				}
+			}
+		}
+	}
+
+	// Vertical axis.
+	box.y += vel.y * dt
+	tx0 := tile_coord(box.x, tw)
+	tx1 := tile_coord(box.x + box.width - 0.001, tw)
+	for tx in tx0 ..= tx1 {
+		if vel.y > 0 {
+			ty := tile_coord(box.y + box.height - 0.001, th)
+			if tilemap_is_solid(tm, tx, ty) {
+				box.y = f32(ty) * th - box.height
+				vel.y = 0
+				on_ground = true
+				break
+			}
+		} else if vel.y < 0 {
+			ty := tile_coord(box.y, th)
+			if tilemap_is_solid(tm, tx, ty) {
+				box.y = f32(ty + 1) * th
+				vel.y = 0
+				break
+			}
+		}
+	}
+	return
+}
+
+@(private = "file")
+tile_coord :: proc(v, size: f32) -> int {
+	return int(math.floor(v / size))
 }
 
 tilemap_draw :: proc(tm: Tilemap) {

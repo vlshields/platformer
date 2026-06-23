@@ -568,56 +568,7 @@ player_land_active :: proc(p: Player) -> bool {
 
 @(private = "file")
 player_move_and_collide :: proc(p: ^Player, tm: Tilemap, dt: f32) {
-	tw := f32(tm.tile_w)
-	th := f32(tm.tile_h)
-
-	// Horizontal axis.
-	p.box.x += p.vel.x * dt
-	if p.vel.x != 0 {
-		ty0 := tile_floor(p.box.y, th)
-		ty1 := tile_floor(p.box.y + p.box.height - 0.001, th)
-		for ty in ty0 ..= ty1 {
-			if p.vel.x > 0 {
-				tx := tile_floor(p.box.x + p.box.width - 0.001, tw)
-				if tilemap_is_solid(tm, tx, ty) {
-					p.box.x = f32(tx) * tw - p.box.width
-					p.vel.x = 0
-					break
-				}
-			} else {
-				tx := tile_floor(p.box.x, tw)
-				if tilemap_is_solid(tm, tx, ty) {
-					p.box.x = f32(tx + 1) * tw
-					p.vel.x = 0
-					break
-				}
-			}
-		}
-	}
-
-	// Vertical axis.
-	p.box.y += p.vel.y * dt
-	p.on_ground = false
-	tx0 := tile_floor(p.box.x, tw)
-	tx1 := tile_floor(p.box.x + p.box.width - 0.001, tw)
-	for tx in tx0 ..= tx1 {
-		if p.vel.y > 0 {
-			ty := tile_floor(p.box.y + p.box.height - 0.001, th)
-			if tilemap_is_solid(tm, tx, ty) {
-				p.box.y = f32(ty) * th - p.box.height
-				p.vel.y = 0
-				p.on_ground = true
-				break
-			}
-		} else if p.vel.y < 0 {
-			ty := tile_floor(p.box.y, th)
-			if tilemap_is_solid(tm, tx, ty) {
-				p.box.y = f32(ty + 1) * th
-				p.vel.y = 0
-				break
-			}
-		}
-	}
+	p.on_ground = tilemap_move_box(&p.box, &p.vel, tm, dt)
 }
 
 @(private = "file")
