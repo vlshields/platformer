@@ -83,7 +83,8 @@ Player :: struct {
 	anim_time:     f32,
 	anims:         [Anim_State]Animation,
 	rifle:         rl.Texture2D,
-	aim_angle:     f32, // degrees, screen-space (0 = right, +90 = down)
+	aim_angle:     f32, // degrees, screen-space (0 = right, +90 = down); derived each frame
+	aim_vert:      f32, // held aim as a tilt off forward (+ = up), clamped to the arc
 	fire_timer:    f32,
 	gun_recoil:    f32, // 0..1 rifle recoil, spikes on fire and decays
 	bullets:       [MAX_BULLETS]Bullet,
@@ -222,13 +223,7 @@ player_update :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, camera: rl.C
 	}
 
 	// --- input ---
-	dir: f32 = 0
-	if rl.IsKeyDown(.LEFT) || rl.IsKeyDown(.A) {
-		dir -= 1
-	}
-	if rl.IsKeyDown(.RIGHT) || rl.IsKeyDown(.D) {
-		dir += 1
-	}
+	dir := input_move_x() // [-1, 1]; analog from the left stick, full tilt on keys
 	// While the landing animation is recovering, plant the player so it doesn't
 	// slide. A jump can still cancel out of it (handled below).
 	if player_land_active(p^) {
@@ -248,7 +243,7 @@ player_update :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, camera: rl.C
 		}
 	}
 
-	jump_pressed := rl.IsKeyPressed(.SPACE) || rl.IsKeyPressed(.UP) || rl.IsKeyPressed(.W)
+	jump_pressed := input_jump_pressed()
 	jumped := false
 	if jump_pressed && p.jumps_left > 0 && !dashing {
 		p.vel.y = -JUMP_SPEED
@@ -302,10 +297,11 @@ player_update_dash :: proc(p: ^Player, dir, dt: f32) -> bool {
 	p.invuln_timer = max(0, p.invuln_timer - dt)
 	p.dash_timer = max(0, p.dash_timer - dt)
 
-	dash_pressed := rl.IsKeyPressed(.LEFT_SHIFT) || rl.IsKeyPressed(.RIGHT_SHIFT)
+	dash_pressed := input_dash_pressed()
 	can_dash := p.dash_timer <= 0 && p.dash_cooldown <= 0 && !player_land_active(p^)
 	if dash_pressed && can_dash {
-		p.dash_dir = dir != 0 ? dir : (p.facing_left ? -1 : 1)
+		// dir is analog, so snap to a unit direction for the fixed-speed burst.
+		p.dash_dir = dir != 0 ? math.sign(dir) : (p.facing_left ? -1 : 1)
 		p.dash_timer = DASH_DURATION
 		p.dash_cooldown = DASH_COOLDOWN
 		p.invuln_timer = DASH_DURATION // i-frames last exactly as long as the dash
@@ -368,24 +364,48 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 	p.fire_timer -= dt
 
 	pivot := player_rifle_pivot(p^)
-	mouse := rl.GetScreenToWorld2D(rl.GetMousePosition(), camera)
-	mouse_is_left := mouse.x < pivot.x
+	if aim, ok := input_aim_point(pivot, camera); ok {
+		// Which way the aim points horizontally. A dead-center column (aiming
+		// straight up/down -- on the gamepad the stick's X is deadzoned to 0 there)
+		// leaves facing unchanged so the body doesn't jitter at the vertical.
+		want_left := p.facing_left
+		if aim.x < pivot.x {
+			want_left = true
+		} else if aim.x > pivot.x {
+			want_left = false
+		}
 
-	// Standing still and firing behind us swings the whole body around to face
-	// the shot. (Only when planted: mid-run we keep facing our movement.)
-	standing := p.on_ground && p.vel.x == 0
-	if standing && rl.IsMouseButtonPressed(.LEFT) && mouse_is_left != p.facing_left {
-		p.facing_left = mouse_is_left
+		// Turn the body to face the aim so the rifle stays in its forward arc and
+		// never swings past straight up/down -- to shoot behind you, you turn around.
+		// Gamepad: the body tracks the stick continuously, even mid-run (twin-stick).
+		// Mouse: only on a fire press while standing, so a resting cursor behind us
+		// doesn't spin the sprite.
+		if want_left != p.facing_left {
+			if input.device == .Gamepad {
+				p.facing_left = want_left
+			} else if p.on_ground && p.vel.x == 0 && input_fire_pressed() {
+				p.facing_left = want_left
+			}
+		}
+
+		// Capture the aim as a vertical tilt off forward (+ = up), clamped to the
+		// arc. Storing it relative to forward -- not as an absolute angle -- is what
+		// lets the gun mirror cleanly when we turn around (see below).
+		forward: f32 = p.facing_left ? 180 : 0
+		desired := math.to_degrees(math.atan2(aim.y - pivot.y, aim.x - pivot.x))
+		delta := clamp(angle_norm(desired - forward), -AIM_LIMIT, AIM_LIMIT)
+		p.aim_vert = p.facing_left ? delta : -delta
 	}
 
-	// Aim the rifle at the cursor, clamped to the forward arc.
-	forward: f32 = p.facing_left ? 180 : 0
-	desired := math.to_degrees(math.atan2(mouse.y - pivot.y, mouse.x - pivot.x))
-	delta := clamp(angle_norm(desired - forward), -AIM_LIMIT, AIM_LIMIT)
-	p.aim_angle = forward + delta
+	// Re-derive the absolute aim angle from the held tilt and the *current* facing
+	// every frame, even with no fresh aim input. So running the other way (which
+	// flips facing via movement) mirrors the rifle into the new forward arc instead
+	// of leaving it pinned backwards and drawing upside down.
+	forward := p.facing_left ? f32(180) : 0
+	p.aim_angle = forward + (p.facing_left ? p.aim_vert : -p.aim_vert)
 
 	// Can only shoot with feet on the ground -- never while jumping or falling.
-	if p.on_ground && rl.IsMouseButtonDown(.LEFT) && p.fire_timer <= 0 {
+	if p.on_ground && input_fire_down() && p.fire_timer <= 0 {
 		player_fire(p)
 		p.fire_timer = FIRE_COOLDOWN
 	}

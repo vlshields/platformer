@@ -1,0 +1,219 @@
+// Input abstraction: merges keyboard/mouse with a gamepad so the rest of the
+// game asks "is jump pressed?" / "where am I aiming?" without caring about the
+// device. The right stick drives a twin-stick-shooter aim: push it to point the
+// rifle and (past a threshold) auto-fire in that direction.
+//
+// Aim follows a "last device wins" model: we track which device the player most
+// recently used and read aim/fire from only that one. This avoids the classic
+// bug where a controller's resting stick drift fights the mouse cursor for the
+// crosshair. Movement and the discrete action buttons stay live on both devices
+// at once -- there the deadzone (sticks) and edge detection (buttons) already
+// keep idle hardware quiet, so there's nothing to arbitrate.
+
+package game
+
+import "core:log"
+import "core:strings"
+import rl "vendor:raylib"
+
+// We only ever read player one's controller.
+GAMEPAD_ID :: 0
+
+// Below this, a stick reading is treated as centered (noise/rest drift). The
+// movement and aim sticks get different floors: aim wants a firmer push so the
+// rifle doesn't twitch toward resting drift.
+MOVE_DEADZONE :: 0.20
+AIM_DEADZONE :: 0.30
+// Analog triggers read 0..1; past this they count as a digital press.
+TRIGGER_THRESHOLD :: 0.5
+// How far out along the right stick we project the aim point. Only the direction
+// matters to the aim code, so any positive distance past the barrel works.
+AIM_PROJECT_DIST :: 200.0
+
+// Which physical device the player is currently driving. The aim/fire path reads
+// from whichever this names; it flips the instant the other device sees real
+// input (see input_begin_frame). Mouse_Keyboard is the zero value, so that's the
+// default before anything is touched.
+Input_Device :: enum {
+	Mouse_Keyboard,
+	Gamepad,
+}
+
+Input :: struct {
+	device: Input_Device,
+}
+
+input: Input
+
+// Load third-party controller mappings (SDL_GameControllerDB format) so a wide
+// range of pads report standard button/axis layouts. Built-in raylib mappings
+// still cover common pads if this file is missing.
+input_init :: proc() {
+	data, ok := read_entire_file("assets/gamecontrollerdb.txt", context.temp_allocator)
+	if !ok {
+		log.warn("gamecontrollerdb.txt not found; using built-in gamepad mappings only")
+		return
+	}
+	mappings := strings.clone_to_cstring(string(data), context.temp_allocator)
+	rl.SetGamepadMappings(mappings)
+}
+
+// Re-evaluate the active device for this frame. Switch to whichever device shows
+// genuine input; if neither does, keep the last one (so a momentary lull doesn't
+// reset the crosshair). Call once at the top of the frame, before any input is
+// read. Gamepad is checked first so that on a true tie it wins -- a thumb on a
+// stick is a clearer "I'm on the pad" signal than a resting key.
+input_begin_frame :: proc() {
+	if gamepad_input_active() {
+		input.device = .Gamepad
+	} else if mouse_kb_input_active() {
+		input.device = .Mouse_Keyboard
+	}
+}
+
+// Horizontal move intent in [-1, 1]. Keyboard (full tilt) wins when held; else
+// the left stick gives analog control. The deadzone is rescaled so the value
+// eases up from 0 instead of snapping to the floor. Stays live on both devices:
+// the deadzone already silences a resting stick, so there's nothing to arbitrate.
+input_move_x :: proc() -> f32 {
+	dir: f32 = 0
+	if rl.IsKeyDown(.LEFT) || rl.IsKeyDown(.A) {
+		dir -= 1
+	}
+	if rl.IsKeyDown(.RIGHT) || rl.IsKeyDown(.D) {
+		dir += 1
+	}
+	if dir != 0 {
+		return dir
+	}
+	return apply_deadzone(rl.GetGamepadAxisMovement(GAMEPAD_ID, .LEFT_X), MOVE_DEADZONE)
+}
+
+// Jump edge: keyboard or the gamepad's bottom face button (A / cross).
+input_jump_pressed :: proc() -> bool {
+	if rl.IsKeyPressed(.SPACE) || rl.IsKeyPressed(.UP) || rl.IsKeyPressed(.W) {
+		return true
+	}
+	return rl.IsGamepadButtonPressed(GAMEPAD_ID, .RIGHT_FACE_DOWN)
+}
+
+// Dash edge: shift, or the left shoulder / right face button (B / circle) -- two
+// reachable spots so it's easy to flick a dodge with the thumb still on a stick.
+input_dash_pressed :: proc() -> bool {
+	if rl.IsKeyPressed(.LEFT_SHIFT) || rl.IsKeyPressed(.RIGHT_SHIFT) {
+		return true
+	}
+	return(
+		rl.IsGamepadButtonPressed(GAMEPAD_ID, .LEFT_TRIGGER_1) ||
+		rl.IsGamepadButtonPressed(GAMEPAD_ID, .RIGHT_FACE_RIGHT) \
+	)
+}
+
+// Restart edge for the game-over screen: keyboard or the gamepad start button.
+input_restart_pressed :: proc() -> bool {
+	if rl.IsKeyPressed(.R) || rl.IsKeyPressed(.ENTER) {
+		return true
+	}
+	return(
+		rl.IsGamepadButtonPressed(GAMEPAD_ID, .MIDDLE_RIGHT) ||
+		rl.IsGamepadButtonPressed(GAMEPAD_ID, .RIGHT_FACE_DOWN) \
+	)
+}
+
+// World point the rifle should aim at, plus whether there's fresh aim input to
+// apply. On mouse this is always the cursor (ok = true). On gamepad it's a point
+// projected along the right stick -- but only when the stick is pushed past its
+// deadzone; a centered stick returns ok = false so the caller holds the last aim
+// angle instead of snapping the rifle to some default.
+input_aim_point :: proc(pivot: rl.Vector2, camera: rl.Camera2D) -> (point: rl.Vector2, ok: bool) {
+	if input.device == .Gamepad {
+		rx := apply_deadzone(rl.GetGamepadAxisMovement(GAMEPAD_ID, .RIGHT_X), AIM_DEADZONE)
+		ry := apply_deadzone(rl.GetGamepadAxisMovement(GAMEPAD_ID, .RIGHT_Y), AIM_DEADZONE)
+		if rx == 0 && ry == 0 {
+			return {}, false
+		}
+		return pivot + rl.Vector2{rx, ry} * AIM_PROJECT_DIST, true
+	}
+	return rl.GetScreenToWorld2D(rl.GetMousePosition(), camera), true
+}
+
+// Whether the fire input is held this frame, read from the active device: the
+// mouse button, or the right trigger on the gamepad. Aiming the right stick only
+// points the rifle -- it never fires on its own; you pull the trigger to shoot.
+input_fire_down :: proc() -> bool {
+	if input.device == .Gamepad {
+		return rl.GetGamepadAxisMovement(GAMEPAD_ID, .RIGHT_TRIGGER) > TRIGGER_THRESHOLD
+	}
+	return rl.IsMouseButtonDown(.LEFT)
+}
+
+// Fire edge, mouse only: used purely for the stand-still turn-around when the
+// cursor is behind the player. Stick aim handles its own facing continuously.
+input_fire_pressed :: proc() -> bool {
+	return rl.IsMouseButtonPressed(.LEFT)
+}
+
+// True if the gamepad produced real input this frame: a stick off-center, a
+// trigger squeezed, or one of our mapped buttons held.
+@(private = "file")
+gamepad_input_active :: proc() -> bool {
+	if !rl.IsGamepadAvailable(GAMEPAD_ID) {
+		return false
+	}
+	if abs(rl.GetGamepadAxisMovement(GAMEPAD_ID, .LEFT_X)) > MOVE_DEADZONE ||
+	   abs(rl.GetGamepadAxisMovement(GAMEPAD_ID, .LEFT_Y)) > MOVE_DEADZONE ||
+	   abs(rl.GetGamepadAxisMovement(GAMEPAD_ID, .RIGHT_X)) > AIM_DEADZONE ||
+	   abs(rl.GetGamepadAxisMovement(GAMEPAD_ID, .RIGHT_Y)) > AIM_DEADZONE {
+		return true
+	}
+	if rl.GetGamepadAxisMovement(GAMEPAD_ID, .LEFT_TRIGGER) > TRIGGER_THRESHOLD ||
+	   rl.GetGamepadAxisMovement(GAMEPAD_ID, .RIGHT_TRIGGER) > TRIGGER_THRESHOLD {
+		return true
+	}
+	// The buttons we actually map. An unmapped button won't steal focus from the
+	// mouse, which is fine -- it does nothing in-game anyway.
+	return(
+		rl.IsGamepadButtonDown(GAMEPAD_ID, .RIGHT_FACE_DOWN) ||
+		rl.IsGamepadButtonDown(GAMEPAD_ID, .RIGHT_FACE_RIGHT) ||
+		rl.IsGamepadButtonDown(GAMEPAD_ID, .LEFT_TRIGGER_1) ||
+		rl.IsGamepadButtonDown(GAMEPAD_ID, .MIDDLE_RIGHT) \
+	)
+}
+
+// True if the mouse or keyboard produced real input this frame: the mouse moved,
+// a mouse button is held, or one of our mapped keys is held.
+@(private = "file")
+mouse_kb_input_active :: proc() -> bool {
+	delta := rl.GetMouseDelta()
+	if delta.x != 0 || delta.y != 0 {
+		return true
+	}
+	if rl.IsMouseButtonDown(.LEFT) || rl.IsMouseButtonDown(.RIGHT) {
+		return true
+	}
+	return(
+		rl.IsKeyDown(.LEFT) ||
+		rl.IsKeyDown(.RIGHT) ||
+		rl.IsKeyDown(.A) ||
+		rl.IsKeyDown(.D) ||
+		rl.IsKeyDown(.SPACE) ||
+		rl.IsKeyDown(.UP) ||
+		rl.IsKeyDown(.W) ||
+		rl.IsKeyDown(.LEFT_SHIFT) ||
+		rl.IsKeyDown(.RIGHT_SHIFT) ||
+		rl.IsKeyDown(.R) ||
+		rl.IsKeyDown(.ENTER) \
+	)
+}
+
+// Collapse a raw axis reading to 0 inside the deadzone, then rescale the live
+// range [dz, 1] back to [0, 1] so output eases up from the edge of the zone.
+@(private = "file")
+apply_deadzone :: proc(v, dz: f32) -> f32 {
+	a := abs(v)
+	if a < dz {
+		return 0
+	}
+	scaled := (a - dz) / (1 - dz)
+	return v < 0 ? -scaled : scaled
+}

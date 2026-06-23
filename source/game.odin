@@ -25,6 +25,8 @@ init :: proc() {
 	rl.SetConfigFlags({.WINDOW_RESIZABLE, .VSYNC_HINT})
 	rl.InitWindow(WINDOW_W, WINDOW_H, "Platformer")
 
+	input_init()
+
 	tm, ok := tilemap_load("assets/maps/level1.tmx")
 	if !ok {
 		log.error("Failed to load level1.tmx")
@@ -44,9 +46,12 @@ init :: proc() {
 update :: proc() {
 	dt := rl.GetFrameTime()
 
+	// Resolve which device is driving before anything reads input this frame.
+	input_begin_frame()
+
 	// Gameplay is frozen on the game-over screen; only the restart key is live.
 	if g.game_over {
-		if rl.IsKeyPressed(.R) || rl.IsKeyPressed(.ENTER) {
+		if input_restart_pressed() {
 			restart_game()
 		}
 	} else {
