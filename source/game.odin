@@ -123,13 +123,20 @@ restart_game :: proc() {
 	g.game_over = false
 }
 
-// Player health bar, pinned to the top-left under the FPS counter.
+// Player health and aura bars, pinned to the top-left under the FPS counter.
 draw_hud :: proc() {
 	x, y, w, h: i32 = 10, 30, 200, 14
 	frac := clamp(f32(g.player.hp) / PLAYER_MAX_HP, 0, 1)
 	rl.DrawRectangle(x - 2, y - 2, w + 4, h + 4, {0, 0, 0, 160})
 	rl.DrawRectangle(x, y, i32(f32(w) * frac), h, {60, 200, 80, 255})
 	rl.DrawText(rl.TextFormat("HP %d/%d", i32(g.player.hp), i32(PLAYER_MAX_HP)), x + 6, y + 2, 10, rl.WHITE)
+
+	// Aura shield bar, drawn just below HP in blue.
+	ay := y + h + 4
+	afrac := clamp(g.player.aura / AURA_MAX, 0, 1)
+	rl.DrawRectangle(x - 2, ay - 2, w + 4, h + 4, {0, 0, 0, 160})
+	rl.DrawRectangle(x, ay, i32(f32(w) * afrac), h, {70, 150, 240, 255})
+	rl.DrawText(rl.TextFormat("AURA %d/%d", i32(g.player.aura), i32(AURA_MAX)), x + 6, ay + 2, 10, rl.WHITE)
 }
 
 // Full-screen death overlay with a restart prompt.

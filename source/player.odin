@@ -24,6 +24,15 @@ LAND_MIN_SPEED :: 200.0 // impact speed below which we skip the landing recovery
 PLAYER_MAX_HP :: 75
 BULLET_DAMAGE :: 4 // each laser bolt's bite out of an enemy's health
 
+// Aura shield: a regenerating buffer that soaks damage before it reaches HP.
+// Overflow past the aura spills into HP. HP itself never regenerates -- only the
+// aura does, after a quiet spell with no incoming damage. The recharge delay is
+// longer when a hit drops the aura all the way to empty (a "break").
+AURA_MAX :: 50
+AURA_REGEN_RATE :: 25.0 // aura points restored per second once recharging
+AURA_REGEN_DELAY :: 2.0 // seconds of no damage before a partial aura recharges
+AURA_BROKEN_DELAY :: 4.0 // seconds before a fully-broken aura recharges
+
 // Dash: a brief horizontal burst that grants invulnerability for its whole
 // duration, then locks out behind a cooldown. The dash is flat -- gravity is
 // suspended while it runs -- so it reads as a clean lunge in air or on ground.
@@ -74,6 +83,8 @@ Player :: struct {
 	box:           rl.Rectangle, // collision box, in world pixels
 	spawn:         rl.Vector2, // respawn point (feet), in world pixels
 	hp:            int,
+	aura:          f32, // shield buffer, 0..AURA_MAX; soaks damage before HP
+	aura_delay:    f32, // > 0 while the aura is locked out of recharging
 	burn_tick:     f32, // counts down between flamethrower damage ticks
 	vel:           rl.Vector2,
 	on_ground:     bool,
@@ -157,6 +168,7 @@ player_init :: proc(p: ^Player, spawn: rl.Vector2) {
 	p.spawn = spawn
 	p.box = {spawn.x - HITBOX_W / 2, spawn.y - HITBOX_H, HITBOX_W, HITBOX_H}
 	p.hp = PLAYER_MAX_HP
+	p.aura = AURA_MAX
 	p.state = .Idle
 }
 
@@ -166,6 +178,8 @@ player_reset :: proc(p: ^Player) {
 	p.box = {p.spawn.x - HITBOX_W / 2, p.spawn.y - HITBOX_H, HITBOX_W, HITBOX_H}
 	p.vel = {}
 	p.hp = PLAYER_MAX_HP
+	p.aura = AURA_MAX
+	p.aura_delay = 0
 	p.burn_tick = 0
 	p.state = .Idle
 	p.jumps_left = MAX_JUMPS
@@ -180,13 +194,34 @@ player_reset :: proc(p: ^Player) {
 	p.afterimages = {}
 }
 
-// Take a hit. Damage is ignored while invulnerable (e.g. mid-dash). HP only ever
-// clamps down to zero here; the game-over check in update() acts on the death.
+// Take a hit. Damage is ignored while invulnerable (e.g. mid-dash). The aura
+// shield soaks the blow first; only what spills past it bites into HP, which
+// clamps down to zero (the game-over check in update() acts on the death). Any
+// damage stalls the aura's recharge -- longer if this hit broke it outright.
 player_damage :: proc(p: ^Player, amount: int) {
 	if player_is_invulnerable(p^) {
 		return
 	}
-	p.hp = max(0, p.hp - amount)
+	remaining := f32(amount)
+	absorbed := min(p.aura, remaining)
+	p.aura -= absorbed
+	remaining -= absorbed
+	if remaining > 0 {
+		p.hp = max(0, p.hp - int(remaining))
+	}
+	p.aura_delay = p.aura <= 0 ? AURA_BROKEN_DELAY : AURA_REGEN_DELAY
+}
+
+// Tick the aura's recharge. After AURA_*_DELAY seconds clear of damage, the aura
+// refills at a steady rate up to its cap. HP is never touched here.
+player_update_aura :: proc(p: ^Player, dt: f32) {
+	if p.aura_delay > 0 {
+		p.aura_delay = max(0, p.aura_delay - dt)
+		return
+	}
+	if p.aura < AURA_MAX {
+		p.aura = min(AURA_MAX, p.aura + AURA_REGEN_RATE * dt)
+	}
 }
 
 player_is_dead :: proc(p: Player) -> bool {
@@ -284,6 +319,7 @@ player_update :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []
 	}
 
 	player_update_trail(p, dashing, dt)
+	player_update_aura(p, dt)
 	player_update_aim_and_fire(p, tm, hellbots, weelbots, camera, dt)
 }
 
