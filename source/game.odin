@@ -94,7 +94,7 @@ update_world :: proc(dt: f32) {
 		hellbot_update(&hb, player_pos, g.tilemap, dt)
 	}
 	for &wb in g.weelbots {
-		weelbot_update(&wb, player_pos, g.tilemap, dt)
+		weelbot_update(&wb, player_pos, g.tilemap, g.camera, dt)
 	}
 
 	// Burn the player while they stand in any bot's flame cone.
@@ -178,6 +178,15 @@ update_camera :: proc() {
 		target.y = map_h / 2
 	}
 	g.camera.target = target
+}
+
+// The visible world rectangle for `cam`, derived by projecting the screen corners
+// back into world space (so it respects zoom, offset, and rotation). Used to gate
+// enemy aggro on whether a bot is actually on screen.
+camera_view_bounds :: proc(cam: rl.Camera2D) -> rl.Rectangle {
+	top_left := rl.GetScreenToWorld2D({0, 0}, cam)
+	bottom_right := rl.GetScreenToWorld2D({f32(rl.GetScreenWidth()), f32(rl.GetScreenHeight())}, cam)
+	return {top_left.x, top_left.y, bottom_right.x - top_left.x, bottom_right.y - top_left.y}
 }
 
 // In a web build, this is called when the browser changes size.

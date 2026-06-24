@@ -164,7 +164,7 @@ weelbot_damage :: proc(wb: ^Weelbot, amount: int) {
 	}
 }
 
-weelbot_update :: proc(wb: ^Weelbot, target: rl.Vector2, tm: Tilemap, dt: f32) {
+weelbot_update :: proc(wb: ^Weelbot, target: rl.Vector2, tm: Tilemap, cam: rl.Camera2D, dt: f32) {
 	// A dead bot is inactive, but its bolts keep flying until they land or expire.
 	if !wb.active {
 		weelbot_update_bullets(wb, tm, dt)
@@ -181,8 +181,13 @@ weelbot_update :: proc(wb: ^Weelbot, target: rl.Vector2, tm: Tilemap, dt: f32) {
 	to_target := target - center
 	dist_sq := to_target.x * to_target.x + to_target.y * to_target.y
 
+	// Aggro requires both line-of-sight range and that the bot is actually on screen:
+	// a bot lurking offscreen stays dormant and won't chase the player it can't see.
+	// Aggro is sticky, so once awake it keeps pursuing even if it later rolls offscreen.
 	if !wb.aggro && dist_sq <= WEELBOT_SIGHT_RANGE * WEELBOT_SIGHT_RANGE {
-		wb.aggro = true
+		if rl.CheckCollisionRecs(wb.box, camera_view_bounds(cam)) {
+			wb.aggro = true
+		}
 	}
 
 	// Close the horizontal gap until within the standoff range, then plant.
