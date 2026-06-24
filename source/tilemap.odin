@@ -28,6 +28,7 @@ Tilemap :: struct {
 	solid:                 []bool, // width*height, true where a tile blocks movement
 	spawn:                 rl.Vector2, // player spawn point, in pixels
 	hellbot_spawns:        []rl.Vector2, // hellbot spawn points, in pixels
+	weelbot_spawns:        []rl.Vector2, // weelbot spawn points, in pixels
 }
 
 tilemap_load :: proc(tmx_path: string, allocator := context.allocator) -> (tm: Tilemap, ok: bool) {
@@ -93,14 +94,14 @@ tilemap_load :: proc(tmx_path: string, allocator := context.allocator) -> (tm: T
 		tm.solid = make([]bool, tile_count)
 	}
 
-	tm.spawn, tm.hellbot_spawns = parse_objects(doc, map_id)
+	tm.spawn, tm.hellbot_spawns, tm.weelbot_spawns = parse_objects(doc, map_id)
 
 	ok = true
 	return
 }
 
 // Walk the Tiled object layer once, pulling out the player spawn point and every
-// hellbot spawn point. Each object is a Tiled "point", so its x/y is the pixel
+// enemy spawn point. Each object is a Tiled "point", so its x/y is the pixel
 // position the corresponding entity's feet should rest on.
 @(private = "file")
 parse_objects :: proc(
@@ -109,11 +110,13 @@ parse_objects :: proc(
 ) -> (
 	player_spawn: rl.Vector2,
 	hellbots: []rl.Vector2,
+	weelbots: []rl.Vector2,
 ) {
 	spawns := make([dynamic]rl.Vector2)
+	weelbot_spawns := make([dynamic]rl.Vector2)
 	group_id, has_group := xml.find_child_by_ident(doc, map_id, "objectgroup")
 	if !has_group {
-		return {}, spawns[:]
+		return {}, spawns[:], weelbot_spawns[:]
 	}
 	nth := 0
 	for {
@@ -133,9 +136,11 @@ parse_objects :: proc(
 			player_spawn = pos
 		case "Enemy_Hellbot":
 			append(&spawns, pos)
+		case "Enemy_weelbot":
+			append(&weelbot_spawns, pos)
 		}
 	}
-	return player_spawn, spawns[:]
+	return player_spawn, spawns[:], weelbot_spawns[:]
 }
 
 tilemap_destroy :: proc(tm: ^Tilemap) {
@@ -147,6 +152,7 @@ tilemap_destroy :: proc(tm: ^Tilemap) {
 	delete(tm.layers)
 	delete(tm.solid)
 	delete(tm.hellbot_spawns)
+	delete(tm.weelbot_spawns)
 }
 
 tilemap_pixel_width :: proc(tm: Tilemap) -> f32 {

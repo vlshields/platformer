@@ -15,6 +15,8 @@ Game :: struct {
 	player:         Player,
 	hellbots:       []Hellbot,
 	hellbot_assets: Hellbot_Assets,
+	weelbots:       []Weelbot,
+	weelbot_assets: Weelbot_Assets,
 	camera:         rl.Camera2D,
 }
 
@@ -37,6 +39,9 @@ init :: proc() {
 
 	g.hellbot_assets = hellbot_assets_load()
 	g.hellbots = hellbots_spawn(g.tilemap.hellbot_spawns)
+
+	g.weelbot_assets = weelbot_assets_load()
+	g.weelbots = weelbots_spawn(g.tilemap.weelbot_spawns)
 
 	g.camera = {
 		zoom = CAMERA_ZOOM,
@@ -66,6 +71,7 @@ update :: proc() {
 	rl.BeginMode2D(g.camera)
 	tilemap_draw(g.tilemap)
 	hellbots_draw(g.hellbots, g.hellbot_assets)
+	weelbots_draw(g.weelbots, g.weelbot_assets)
 	player_draw(g.player)
 	hellbots_draw_flames(g.hellbots) // additive glow, drawn last so it reads on top
 	rl.EndMode2D()
@@ -82,10 +88,13 @@ update :: proc() {
 
 // Advance one frame of simulation: player, enemies, and the combat between them.
 update_world :: proc(dt: f32) {
-	player_update(&g.player, g.tilemap, g.hellbots, g.camera, dt)
+	player_update(&g.player, g.tilemap, g.hellbots, g.weelbots, g.camera, dt)
 	player_pos := player_center(g.player)
 	for &hb in g.hellbots {
 		hellbot_update(&hb, player_pos, g.tilemap, dt)
+	}
+	for &wb in g.weelbots {
+		weelbot_update(&wb, player_pos, g.tilemap, dt)
 	}
 
 	// Burn the player while they stand in any bot's flame cone.
@@ -98,6 +107,9 @@ update_world :: proc(dt: f32) {
 	}
 	player_apply_burn(&g.player, burning, dt)
 
+	// Resolve weelbot laser bolts against the player.
+	weelbots_hit_player(g.weelbots, &g.player)
+
 	if player_is_dead(g.player) {
 		g.game_over = true
 	}
@@ -107,6 +119,7 @@ update_world :: proc(dt: f32) {
 restart_game :: proc() {
 	player_reset(&g.player)
 	hellbots_reset(g.hellbots, g.tilemap.hellbot_spawns)
+	weelbots_reset(g.weelbots, g.tilemap.weelbot_spawns)
 	g.game_over = false
 }
 
@@ -168,6 +181,7 @@ parent_window_size_changed :: proc(w, h: int) {
 shutdown :: proc() {
 	player_destroy(&g.player)
 	hellbots_destroy(g.hellbots, &g.hellbot_assets)
+	weelbots_destroy(g.weelbots, &g.weelbot_assets)
 	tilemap_destroy(&g.tilemap)
 	rl.CloseWindow()
 }
