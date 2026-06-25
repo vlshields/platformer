@@ -679,7 +679,7 @@ fireball_hits_enemy :: proc(box: rl.Rectangle, hellbots: []Hellbot, weelbots: []
 		}
 	}
 	for &wb in weelbots {
-		if !wb.active {
+		if !wb.active || wb.state == .Dead {
 			continue
 		}
 		if rl.CheckCollisionRecs(box, wb.box) {
@@ -780,7 +780,7 @@ bullet_hits_hellbot :: proc(b: Bullet, hellbots: []Hellbot) -> bool {
 @(private = "file")
 bullet_hits_weelbot :: proc(b: Bullet, weelbots: []Weelbot) -> bool {
 	for &wb in weelbots {
-		if !wb.active {
+		if !wb.active || wb.state == .Dead {
 			continue
 		}
 		if rl.CheckCollisionPointRec(b.pos, wb.box) {

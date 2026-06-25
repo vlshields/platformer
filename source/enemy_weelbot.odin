@@ -35,6 +35,8 @@ WEELBOT_RANGE_JITTER :: 28 // +/- pixels
 
 // Combat: a fragile bot that trades staying power for a fast trigger.
 WEELBOT_MAX_HP :: 14
+WEELBOT_DEATH_FRAMES :: 6
+WEELBOT_DEATH_FPS :: 12.0
 WEELBOT_FIRE_COOLDOWN :: 0.42 // seconds between shots (semi-auto, short cooldown)
 WEELBOT_BULLET_DAMAGE :: 8
 WEELBOT_BULLET_SPEED :: 380.0
@@ -63,7 +65,7 @@ Weelbot_State :: enum {
 	Idle, // no target acquired
 	Move, // rolling toward the player
 	Attack, // planted, holding the firing pose
-	Dead, // hp gone; deactivated next frame (no death animation)
+	Dead, // playing the death animation, then removed
 }
 
 Weelbot :: struct {
@@ -91,6 +93,7 @@ Weelbot_Assets :: struct {
 	idle:         rl.Texture2D,
 	move:         rl.Texture2D,
 	attack:       rl.Texture2D,
+	death:        rl.Texture2D,
 	gun:          rl.Texture2D,
 	flash_shader: rl.Shader,
 	flash_loc:    i32, // location of the shader's `flash` uniform
@@ -104,6 +107,7 @@ weelbot_assets_load :: proc() -> Weelbot_Assets {
 		idle = rl.LoadTexture("assets/sprites/enemies/enemy_weelbot_idle.png"),
 		move = rl.LoadTexture("assets/sprites/enemies/enemy_weelbot_agroed.png"),
 		attack = rl.LoadTexture("assets/sprites/enemies/enemy_weelbot_attacking.png"),
+		death = rl.LoadTexture("assets/sprites/enemies/enemy_weelbot_death.png"),
 		gun = rl.LoadTexture("assets/sprites/enemies/weelbot_gun.png"),
 		flash_shader = shader,
 		flash_loc = rl.GetShaderLocation(shader, "flash"),
@@ -142,14 +146,15 @@ weelbots_destroy :: proc(wbs: []Weelbot, assets: ^Weelbot_Assets) {
 	rl.UnloadTexture(assets.idle)
 	rl.UnloadTexture(assets.move)
 	rl.UnloadTexture(assets.attack)
+	rl.UnloadTexture(assets.death)
 	rl.UnloadTexture(assets.gun)
 	rl.UnloadShader(assets.flash_shader)
 	delete(wbs)
 }
 
-// Knock `amount` off this bot's health; crossing zero kills it. With no death
-// animation it simply deactivates (its in-flight bolts are left to expire on their
-// own so a kill doesn't blink away shots already on the way).
+// Knock `amount` off this bot's health; crossing zero kicks off the death
+// animation (which plays once, then the bot deactivates). Its in-flight bolts are
+// left to expire on their own so a kill doesn't blink away shots already on the way.
 weelbot_damage :: proc(wb: ^Weelbot, amount: int) {
 	if wb.state == .Dead || !wb.active {
 		return
@@ -159,19 +164,35 @@ weelbot_damage :: proc(wb: ^Weelbot, amount: int) {
 	if wb.hp <= 0 {
 		wb.hp = 0
 		wb.state = .Dead
-		wb.active = false
+		wb.anim_time = 0
 		wb.vel.x = 0
 	}
 }
 
 weelbot_update :: proc(wb: ^Weelbot, target: rl.Vector2, tm: Tilemap, cam: rl.Camera2D, dt: f32) {
-	// A dead bot is inactive, but its bolts keep flying until they land or expire.
+	// A retired bot is inactive, but its bolts keep flying until they land or expire.
 	if !wb.active {
 		weelbot_update_bullets(wb, tm, dt)
 		return
 	}
 
+	// The hit-flash fades regardless of state (it can fire on the killing blow).
 	wb.flash = max(0, wb.flash - dt / WEELBOT_FLASH_TIME)
+
+	// Dead: stop fighting, fall to rest, play the death clip out, then retire. Its
+	// bolts keep flying so a kill doesn't blink away shots already on the way.
+	if wb.state == .Dead {
+		wb.vel.x = 0
+		wb.vel.y = min(wb.vel.y + WEELBOT_GRAVITY * dt, WEELBOT_MAX_FALL)
+		wb.on_ground = tilemap_move_box(&wb.box, &wb.vel, tm, dt)
+		wb.anim_time += dt
+		weelbot_update_bullets(wb, tm, dt)
+		if wb.anim_time >= f32(WEELBOT_DEATH_FRAMES) / WEELBOT_DEATH_FPS {
+			wb.active = false
+		}
+		return
+	}
+
 	wb.fire_cooldown = max(0, wb.fire_cooldown - dt)
 	wb.attack_pose = max(0, wb.attack_pose - dt)
 	// Recoil bleeds toward zero so each shot's kick is a brief snap.
@@ -311,16 +332,24 @@ weelbots_draw :: proc(wbs: []Weelbot, assets: Weelbot_Assets) {
 		tex: rl.Texture2D
 		frames := 1
 		fps: f32 = 1
+		loop := true
 		switch wb.state {
+		case .Dead:
+			tex, frames, fps, loop = assets.death, WEELBOT_DEATH_FRAMES, WEELBOT_DEATH_FPS, false
 		case .Move:
 			tex, frames, fps = assets.move, WEELBOT_MOVE_FRAMES, WEELBOT_MOVE_FPS
 		case .Attack:
 			tex = assets.attack
-		case .Idle, .Dead:
+		case .Idle:
 			tex = assets.idle
 		}
 
-		frame := int(wb.anim_time * fps) % frames
+		frame := int(wb.anim_time * fps)
+		if loop {
+			frame %= frames
+		} else {
+			frame = min(frame, frames - 1)
+		}
 		src := rl.Rectangle{f32(frame * WEELBOT_FRAME), 0, WEELBOT_FRAME, WEELBOT_FRAME}
 		if wb.facing_left {
 			src.width = -WEELBOT_FRAME
@@ -344,10 +373,14 @@ weelbots_draw :: proc(wbs: []Weelbot, assets: Weelbot_Assets) {
 			rl.DrawTexturePro(tex, src, dst, {}, 0, rl.WHITE)
 		}
 
-		weelbot_draw_gun(wb, assets.gun)
+		// The rifle is part of the body, so it rides along while alive but vanishes
+		// with the death animation, which is a self-contained clip.
+		if wb.state != .Dead {
+			weelbot_draw_gun(wb, assets.gun)
+		}
 
 		// A slim health bar floats above any bot that's hurt but still alive.
-		if wb.hp < WEELBOT_MAX_HP {
+		if wb.state != .Dead && wb.hp < WEELBOT_MAX_HP {
 			weelbot_draw_health(wb)
 		}
 	}
