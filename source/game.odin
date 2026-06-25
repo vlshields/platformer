@@ -121,7 +121,7 @@ update :: proc() {
 
 // Advance one frame of simulation: player, enemies, and the combat between them.
 update_world :: proc(dt: f32) {
-	player_update(&g.player, g.tilemap, g.hellbots, g.weelbots, g.camera, dt)
+	player_update(&g.player, g.tilemap, g.hellbots, g.weelbots, g.insects, g.camera, dt)
 
 	// Stepping into an exit zone warps to the linked level; everything below
 	// operates on this frame's (about-to-be-discarded) world, so bail out first.

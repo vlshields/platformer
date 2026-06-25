@@ -17,9 +17,17 @@ INSECT_HITBOX_H :: 16
 INSECT_OFFSET_X :: 0 // hitbox is the whole frame
 INSECT_OFFSET_Y :: 0
 
-// The sole sprite sheet is an 8-frame wing-flap loop, played fast so the wings blur.
+// The flap sheet is an 8-frame wing-flap loop, played fast so the wings blur.
 INSECT_FLAP_FRAMES :: 8
 INSECT_FLAP_FPS :: 16.0
+
+// Death is a one-shot burst on its own sheet. Its frames are 32x32 -- double the
+// 16x16 body -- so the explosion can spill past the hitbox; we center the larger
+// frame on the box when drawing (see insect_draw_death).
+INSECT_DEATH_FRAME :: 32
+INSECT_DEATH_FRAMES :: 10
+INSECT_DEATH_FPS :: 15.0
+INSECT_DEATH_OFFSET :: (INSECT_DEATH_FRAME - INSECT_FRAME) / 2 // 8px: centers 32 on 16
 
 // Flight: free movement, no gravity. It steers toward a hover point and eases in
 // as it arrives so it settles rather than overshooting.
@@ -60,7 +68,9 @@ Insect :: struct {
 	home:          rl.Vector2, // spawn center; idle insects bob around it
 	vel:           rl.Vector2,
 	facing_left:   bool,
-	active:        bool,
+	active:        bool, // alive and fighting; false once killed
+	dying:         bool, // husk playing the death burst, then removed
+	death_time:    f32, // advances while the death clip plays
 	hp:            int,
 	flash:         f32, // 1 on taking a hit, decays to 0 (white hit-flash)
 	anim_time:     f32,
@@ -74,6 +84,7 @@ Insect :: struct {
 // being reloaded per instance.
 Insect_Assets :: struct {
 	flap:         rl.Texture2D,
+	death:        rl.Texture2D,
 	flash_shader: rl.Shader,
 	flash_loc:    i32, // location of the shader's `flash` uniform
 }
@@ -84,6 +95,7 @@ insect_assets_load :: proc() -> Insect_Assets {
 	shader := rl.LoadShaderFromMemory(nil, strings.clone_to_cstring(HELLBOT_FLASH_FS, context.temp_allocator))
 	return {
 		flap = rl.LoadTexture("assets/sprites/enemies/enemy_flybot.png"),
+		death = rl.LoadTexture("assets/sprites/enemies/enemy_flybot_death.png"),
 		flash_shader = shader,
 		flash_loc = rl.GetShaderLocation(shader, "flash"),
 	}
@@ -118,13 +130,15 @@ insects_reset :: proc(ins: []Insect, spawns: []rl.Vector2) {
 
 insects_destroy :: proc(ins: []Insect, assets: ^Insect_Assets) {
 	rl.UnloadTexture(assets.flap)
+	rl.UnloadTexture(assets.death)
 	rl.UnloadShader(assets.flash_shader)
 	delete(ins)
 }
 
-// Knock `amount` off this insect's health; crossing zero kills it. With no death
-// animation it simply deactivates, leaving its in-flight globs to expire on their
-// own so a kill doesn't blink away venom already on the way.
+// Knock `amount` off this insect's health; crossing zero kills it. Death drops it
+// out of the fight (active = false) but starts a one-shot death burst (dying), and
+// leaves its in-flight globs to expire on their own so a kill doesn't blink away
+// venom already on the way.
 insect_damage :: proc(it: ^Insect, amount: int) {
 	if !it.active {
 		return
@@ -134,13 +148,22 @@ insect_damage :: proc(it: ^Insect, amount: int) {
 	if it.hp <= 0 {
 		it.hp = 0
 		it.active = false
+		it.dying = true
+		it.death_time = 0
 		it.vel = {}
 	}
 }
 
 insect_update :: proc(it: ^Insect, target: rl.Vector2, tm: Tilemap, cam: rl.Camera2D, dt: f32) {
-	// A dead insect is inactive, but its globs keep flying until they land or expire.
+	// A dead insect is inactive, but plays its death burst out and its globs keep
+	// flying until they land or expire.
 	if !it.active {
+		if it.dying {
+			it.death_time += dt
+			if it.death_time >= f32(INSECT_DEATH_FRAMES) / INSECT_DEATH_FPS {
+				it.dying = false
+			}
+		}
 		insect_update_venom(it, tm, dt)
 		return
 	}
@@ -260,6 +283,10 @@ insects_draw :: proc(ins: []Insect, assets: Insect_Assets) {
 			}
 		}
 		if !it.active {
+			// The husk lingers only while the death burst is still playing.
+			if it.dying {
+				insect_draw_death(it, assets)
+			}
 			continue
 		}
 
@@ -287,6 +314,25 @@ insects_draw :: proc(ins: []Insect, assets: Insect_Assets) {
 			insect_draw_health(it)
 		}
 	}
+}
+
+// The death burst, on its own 32x32 sheet. The frame is double the body, so center
+// it on the 16x16 box -- offsetting by INSECT_DEATH_OFFSET on both axes -- and let
+// it bleed past the hitbox. No hit-flash shader: the burst is its own finished art.
+@(private = "file")
+insect_draw_death :: proc(it: Insect, assets: Insect_Assets) {
+	frame := min(int(it.death_time * INSECT_DEATH_FPS), INSECT_DEATH_FRAMES - 1)
+	src := rl.Rectangle{f32(frame * INSECT_DEATH_FRAME), 0, INSECT_DEATH_FRAME, INSECT_DEATH_FRAME}
+	if it.facing_left {
+		src.width = -INSECT_DEATH_FRAME
+	}
+	dst := rl.Rectangle {
+		it.box.x - INSECT_DEATH_OFFSET,
+		it.box.y - INSECT_DEATH_OFFSET,
+		INSECT_DEATH_FRAME,
+		INSECT_DEATH_FRAME,
+	}
+	rl.DrawTexturePro(assets.death, src, dst, {}, 0, rl.WHITE)
 }
 
 // A venom glob: a hot core dot wrapped in a translucent glow, trailing a short

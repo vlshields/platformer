@@ -295,7 +295,7 @@ player_destroy :: proc(p: ^Player) {
 	rl.UnloadTexture(p.rifle)
 }
 
-player_update :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, camera: rl.Camera2D, dt: f32) {
+player_update :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, camera: rl.Camera2D, dt: f32) {
 	ground_at_start := p.on_ground
 	if ground_at_start {
 		p.jumps_left = MAX_JUMPS
@@ -364,7 +364,7 @@ player_update :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []
 
 	player_update_trail(p, dashing, dt)
 	player_update_aura(p, dt)
-	player_update_aim_and_fire(p, tm, hellbots, weelbots, camera, dt)
+	player_update_aim_and_fire(p, tm, hellbots, weelbots, insects, camera, dt)
 }
 
 // Advance dash and invulnerability timers and start a new dash on key press.
@@ -440,7 +440,7 @@ spawn_afterimage :: proc(p: ^Player) {
 }
 
 @(private = "file")
-player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, camera: rl.Camera2D, dt: f32) {
+player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, camera: rl.Camera2D, dt: f32) {
 	p.fire_timer -= dt
 
 	pivot := player_rifle_pivot(p^)
@@ -490,7 +490,7 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 		p.fire_timer = FIRE_COOLDOWN
 	}
 
-	player_update_bullets(p, tm, hellbots, weelbots, dt)
+	player_update_bullets(p, tm, hellbots, weelbots, insects, dt)
 }
 
 // World-space rifle pivot: the gun's centerline at the player's hands. During the
@@ -530,7 +530,7 @@ player_fire :: proc(p: ^Player) {
 }
 
 @(private = "file")
-player_update_bullets :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, dt: f32) {
+player_update_bullets :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, dt: f32) {
 	map_w := tilemap_pixel_width(tm)
 	map_h := tilemap_pixel_height(tm)
 	for &b in p.bullets {
@@ -538,7 +538,7 @@ player_update_bullets :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weel
 			continue
 		}
 		b.pos += b.vel * dt
-		if bullet_hits_hellbot(b, hellbots) || bullet_hits_weelbot(b, weelbots) {
+		if bullet_hits_hellbot(b, hellbots) || bullet_hits_weelbot(b, weelbots) || bullet_hits_insect(b, insects) {
 			spawn_impact_sparks(p, b.pos, b.vel)
 			b.alive = false
 			continue
@@ -579,6 +579,21 @@ bullet_hits_weelbot :: proc(b: Bullet, weelbots: []Weelbot) -> bool {
 		}
 		if rl.CheckCollisionPointRec(b.pos, wb.box) {
 			weelbot_damage(&wb, BULLET_DAMAGE)
+			return true
+		}
+	}
+	return false
+}
+
+// Test a bullet against every live insect, damaging the first one it strikes.
+@(private = "file")
+bullet_hits_insect :: proc(b: Bullet, insects: []Insect) -> bool {
+	for &it in insects {
+		if !it.active {
+			continue
+		}
+		if rl.CheckCollisionPointRec(b.pos, it.box) {
+			insect_damage(&it, BULLET_DAMAGE)
 			return true
 		}
 	}
