@@ -212,7 +212,7 @@ hellbot_update :: proc(hb: ^Hellbot, target: rl.Vector2, tm: Tilemap, dt: f32) {
 		hb.vel.y = min(hb.vel.y + HELLBOT_GRAVITY * dt, HELLBOT_MAX_FALL)
 		hb.on_ground = tilemap_move_box(&hb.box, &hb.vel, tm, dt)
 		hb.anim_time += dt
-		hellbot_update_flames(hb, dt) // let any lingering embers fade
+		hellbot_update_flames(hb, tm, dt) // let any lingering embers fade
 		if hb.anim_time >= f32(HELLBOT_DEATH_FRAMES) / HELLBOT_DEATH_FPS {
 			hb.active = false
 		}
@@ -267,7 +267,7 @@ hellbot_update :: proc(hb: ^Hellbot, target: rl.Vector2, tm: Tilemap, dt: f32) {
 	if attacking {
 		hellbot_emit_flames(hb, dt)
 	}
-	hellbot_update_flames(hb, dt)
+	hellbot_update_flames(hb, tm, dt)
 }
 
 // Unit vector from the muzzle to the target, falling back to straight-ahead.
@@ -281,23 +281,90 @@ hellbot_aim_at :: proc(hb: Hellbot, target: rl.Vector2) -> rl.Vector2 {
 	return d / len
 }
 
-// True if `point` lies in this bot's damaging flame cone this frame: within reach
-// of the muzzle and inside the half-angle around the burst's locked aim. Cheap
-// enough (a length + a dot) to run per bot per frame instead of per particle.
-hellbot_flame_hits :: proc(hb: Hellbot, point: rl.Vector2) -> bool {
+// How far the flame front has advanced from the muzzle `elapsed` seconds into a
+// burst. An ember launched at the burst's start travels at SPEED bled off by DRAG,
+// so its reach is SPEED/DRAG*(1 - e^(-DRAG*t)) -- the same curve that lands the
+// longest-lived ember right at FLAME_REACH. Capping the damage cone at this front
+// is what keeps a distant player from being burned before the visible spray gets
+// to them: the cone now grows out of the muzzle in step with the flame.
+@(private = "file")
+hellbot_flame_front :: proc(elapsed: f32) -> f32 {
+	travel := min(elapsed, HELLBOT_FLAME_LIFE)
+	return HELLBOT_FLAME_SPEED / HELLBOT_FLAME_DRAG * (1 - math.exp(-HELLBOT_FLAME_DRAG * travel))
+}
+
+// True if `point` lies in this bot's damaging flame cone this frame: inside the
+// half-angle around the burst's locked aim, within the *advancing* flame front
+// (not the full reach -- see hellbot_flame_front), and with a clear line from the
+// muzzle. Cheap enough (a length, an exp, a dot, and a short grid walk) to run per
+// bot per frame instead of per particle.
+hellbot_flame_hits :: proc(hb: Hellbot, point: rl.Vector2, tm: Tilemap) -> bool {
 	if !hb.active || hb.attack_timer <= 0 {
 		return false
 	}
-	to_pt := point - hellbot_muzzle(hb)
+	muzzle := hellbot_muzzle(hb)
+	to_pt := point - muzzle
 	dist := math.sqrt(to_pt.x * to_pt.x + to_pt.y * to_pt.y)
 	if dist < 1 {
 		return true
 	}
-	if dist > HELLBOT_FLAME_REACH {
+	elapsed := HELLBOT_ATTACK_DURATION - hb.attack_timer
+	reach := min(f32(HELLBOT_FLAME_REACH), hellbot_flame_front(elapsed))
+	if dist > reach {
 		return false
 	}
 	cos_pt := (to_pt.x * hb.aim.x + to_pt.y * hb.aim.y) / dist
-	return cos_pt >= math.cos(math.to_radians(f32(HELLBOT_FLAME_CONE_DEG)))
+	if cos_pt < math.cos(math.to_radians(f32(HELLBOT_FLAME_CONE_DEG))) {
+		return false
+	}
+	// The embers die against solid tiles; the cone must too, so a wall between the
+	// muzzle and the player blocks the burn instead of letting it pass through cover.
+	return !hellbot_los_blocked(tm, muzzle, point)
+}
+
+// True if a solid tile interrupts the straight segment from `a` to `b`. Walks the
+// grid cell-by-cell (Amanatides-Woo voxel traversal), so it visits exactly the
+// tiles the segment crosses -- no oversampling, and no thin wall slips through a
+// corner. Bounded by the segment length (a few tiles at most for the flame cone).
+@(private = "file")
+hellbot_los_blocked :: proc(tm: Tilemap, a, b: rl.Vector2) -> bool {
+	tw := f32(tm.tile_w)
+	th := f32(tm.tile_h)
+	tx := int(math.floor(a.x / tw))
+	ty := int(math.floor(a.y / th))
+	tx_end := int(math.floor(b.x / tw))
+	ty_end := int(math.floor(b.y / th))
+
+	dx := b.x - a.x
+	dy := b.y - a.y
+	step_x := dx > 0 ? 1 : -1
+	step_y := dy > 0 ? 1 : -1
+
+	// Param distance (t along the segment, 0..1) to advance one full cell per axis,
+	// and to reach the first grid line ahead. Axis with no motion never ticks.
+	huge := max(f32)
+	t_step_x := dx != 0 ? abs(tw / dx) : huge
+	t_step_y := dy != 0 ? abs(th / dy) : huge
+	next_vx := dx > 0 ? f32(tx + 1) * tw : f32(tx) * tw
+	next_hy := dy > 0 ? f32(ty + 1) * th : f32(ty) * th
+	t_max_x := dx != 0 ? (next_vx - a.x) / dx : huge
+	t_max_y := dy != 0 ? (next_hy - a.y) / dy : huge
+
+	for {
+		if tilemap_is_solid(tm, tx, ty) {
+			return true
+		}
+		if tx == tx_end && ty == ty_end {
+			return false
+		}
+		if t_max_x < t_max_y {
+			t_max_x += t_step_x
+			tx += step_x
+		} else {
+			t_max_y += t_step_y
+			ty += step_y
+		}
+	}
 }
 
 @(private = "file")
@@ -357,7 +424,7 @@ hellbot_add_flame :: proc(hb: ^Hellbot, pos, vel: rl.Vector2, life: f32) {
 }
 
 @(private = "file")
-hellbot_update_flames :: proc(hb: ^Hellbot, dt: f32) {
+hellbot_update_flames :: proc(hb: ^Hellbot, tm: Tilemap, dt: f32) {
 	for &f in hb.flames {
 		if f.life <= 0 {
 			continue
@@ -366,6 +433,12 @@ hellbot_update_flames :: proc(hb: ^Hellbot, dt: f32) {
 		f.vel.y -= HELLBOT_FLAME_BUOYANCY * dt // hot gas rises, curling the tips up
 		f.vel = f.vel * (1 - HELLBOT_FLAME_DRAG * dt) // bleed off speed so it fattens
 		f.pos += f.vel * dt
+		// die against solid platforms, just like bullets do
+		tx := int(math.floor(f.pos.x / f32(tm.tile_w)))
+		ty := int(math.floor(f.pos.y / f32(tm.tile_h)))
+		if tilemap_is_solid(tm, tx, ty) {
+			f.life = 0
+		}
 	}
 }
 

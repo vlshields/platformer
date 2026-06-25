@@ -144,7 +144,7 @@ update_world :: proc(dt: f32) {
 	// Burn the player while they stand in any bot's flame cone.
 	burning := false
 	for hb in g.hellbots {
-		if hellbot_flame_hits(hb, player_pos) {
+		if hellbot_flame_hits(hb, player_pos, g.tilemap) {
 			burning = true
 			break
 		}
