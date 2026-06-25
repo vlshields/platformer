@@ -162,9 +162,10 @@ insects_destroy :: proc(ins: []Insect, assets: ^Insect_Assets) {
 // out of the fight (active = false) but starts a one-shot death burst (dying), and
 // leaves its in-flight globs to expire on their own so a kill doesn't blink away
 // venom already on the way.
-insect_damage :: proc(it: ^Insect, amount: int) {
+// Returns true on the killing blow so the caller can pay out the kill reward.
+insect_damage :: proc(it: ^Insect, amount: int) -> (killed: bool) {
 	if !it.active {
-		return
+		return false
 	}
 	it.hp -= amount
 	it.flash = 1 // pop the white hit-flash
@@ -174,7 +175,9 @@ insect_damage :: proc(it: ^Insect, amount: int) {
 		it.dying = true
 		it.death_time = 0
 		it.vel = {}
+		killed = true
 	}
+	return killed
 }
 
 insect_update :: proc(it: ^Insect, target: rl.Vector2, tm: Tilemap, cam: rl.Camera2D, dt: f32) {

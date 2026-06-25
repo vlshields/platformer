@@ -2,6 +2,7 @@ package game
 
 import "core:math"
 import rl "vendor:raylib"
+import rlgl "vendor:raylib/rlgl"
 
 // The sprite sheets are 32x32 frames, but the character only fills part of each
 // frame. The collision box is the tighter silhouette of the standing poses
@@ -80,6 +81,15 @@ Spark :: struct {
 	life: f32,
 }
 
+// A mote of Hol -- the game's currency -- shaken loose when an enemy dies. It
+// pops outward from the kill, then homes in on the player and is banked on
+// contact. `active` marks a live mote; a spent slot is reused for the next kill.
+Hol_Orb :: struct {
+	pos:    rl.Vector2,
+	vel:    rl.Vector2,
+	active: bool,
+}
+
 // A frozen echo of the player sprite, dropped along the dash path. Each one
 // fades from a cool tint to nothing over its `life`, forming the dash trail.
 Afterimage :: struct {
@@ -123,6 +133,8 @@ Player :: struct {
 	invuln_timer:  f32, // > 0 while the player cannot take damage
 	afterimages:   [MAX_AFTERIMAGES]Afterimage,
 	afterimage_t:  f32, // counts down to the next trail echo while dashing
+	hol:           int, // total Hol currency banked, shown on the HUD
+	hol_orbs:      [MAX_HOL_ORBS]Hol_Orb, // motes in flight from kills to the player
 }
 
 // Rifle overlay: pivot is on the frame's center column at the gun's centerline
@@ -164,6 +176,20 @@ FIRE_PARTICLE_DRAG :: 3.0 // velocity damping/sec, gives the burst a puffed-out 
 FIRE_PARTICLE_SIZE :: 3.6 // base ember radius (laser sparks are ~1.6), world px
 FIRE_GLOW_COLOR :: rl.Color{255, 110, 30, 130} // translucent outer flame
 FIRE_CORE_COLOR :: rl.Color{255, 225, 130, 255} // hot inner core
+
+// Hol drops: every kill sheds HOL_PER_KILL white motes at the corpse. Each pops
+// outward, then accelerates toward the player like a magnet and banks one Hol on
+// contact -- so the HUD total ticks up as the motes stream in.
+HOL_PER_KILL :: 5
+MAX_HOL_ORBS :: 128 // pool cap; comfortably over a few simultaneous kills
+HOL_ORB_POP_SPEED :: 95.0 // initial outward burst, px/s (scaled 0.4..1.0 per mote)
+HOL_ORB_DRAG :: 2.2 // bleeds the outward pop so the homing pull takes over
+HOL_ORB_ACCEL :: 1000.0 // homing acceleration toward the player, px/s^2
+HOL_ORB_MAX_SPEED :: 540.0 // terminal homing speed, px/s
+HOL_ORB_COLLECT_DIST :: 6.0 // within this of the player center, the mote is banked
+HOL_ORB_SIZE :: 2.6 // core radius, world px (glow is wider)
+HOL_GLOW_COLOR :: rl.Color{170, 215, 255, 70} // soft cool-white halo
+HOL_CORE_COLOR :: rl.Color{255, 255, 255, 255} // bright white core
 
 // Each shot kicks the rifle: a normalized 0..1 recoil that spikes to 1 on fire
 // and decays, driving a barrel-ward pushback and an upward muzzle climb in draw.
@@ -251,6 +277,9 @@ player_reset :: proc(p: ^Player) {
 	p.fire_particles = {}
 	p.sparks = {}
 	p.afterimages = {}
+	// Banked Hol persists across a reset; only the in-flight motes (which point at
+	// the old world) are cleared.
+	p.hol_orbs = {}
 }
 
 // Take a hit. Damage is ignored while invulnerable (e.g. mid-dash). The aura
@@ -550,6 +579,7 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 
 	player_update_bullets(p, tm, hellbots, weelbots, insects, dt)
 	player_update_fireballs(p, tm, hellbots, weelbots, insects, dt)
+	player_update_hol_orbs(p, dt)
 }
 
 // Launch a fireball from the muzzle along the current aim, reusing the first free
@@ -586,7 +616,7 @@ player_update_fireballs :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, we
 		fireball_cancel_projectiles(box, weelbots, insects)
 
 		// Detonate on the first enemy hit, throwing the ember burst at the impact.
-		if fireball_hits_enemy(box, hellbots, weelbots, insects) {
+		if fireball_hits_enemy(p, box, hellbots, weelbots, insects) {
 			spawn_fire_burst(p, f.pos)
 			f.alive = false
 			continue
@@ -645,6 +675,58 @@ player_update_fire_particles :: proc(p: ^Player, dt: f32) {
 	}
 }
 
+// Shed a small burst of Hol motes at a kill site -- one per Hol the kill is
+// worth. Each pops off in a random direction; the homing in player_update_hol_orbs
+// then reels them into the player. Excess spawns (pool full) are simply dropped.
+@(private = "file")
+spawn_hol_orbs :: proc(p: ^Player, at: rl.Vector2) {
+	spawned := 0
+	for &o in p.hol_orbs {
+		if o.active {
+			continue
+		}
+		ang := math.to_radians(f32(rl.GetRandomValue(0, 359)))
+		spd := HOL_ORB_POP_SPEED * f32(rl.GetRandomValue(40, 100)) / 100
+		o = {
+			pos    = at,
+			vel    = {math.cos(ang), math.sin(ang)} * spd,
+			active = true,
+		}
+		spawned += 1
+		if spawned >= HOL_PER_KILL {
+			break
+		}
+	}
+}
+
+// Reel every live Hol mote toward the player: drag bleeds the initial pop while a
+// steady acceleration pulls it inward (capped at a terminal speed), so motes arc
+// out then home in. A mote that reaches the player is banked (+1 Hol) and freed.
+@(private = "file")
+player_update_hol_orbs :: proc(p: ^Player, dt: f32) {
+	center := player_center(p^)
+	for &o in p.hol_orbs {
+		if !o.active {
+			continue
+		}
+		dx := center.x - o.pos.x
+		dy := center.y - o.pos.y
+		dist := math.sqrt(dx * dx + dy * dy)
+		if dist <= HOL_ORB_COLLECT_DIST {
+			o.active = false
+			p.hol += 1
+			continue
+		}
+		o.vel *= 1 - min(HOL_ORB_DRAG * dt, 1)
+		o.vel += rl.Vector2{dx, dy} / dist * HOL_ORB_ACCEL * dt
+		spd := math.sqrt(o.vel.x * o.vel.x + o.vel.y * o.vel.y)
+		if spd > HOL_ORB_MAX_SPEED {
+			o.vel *= HOL_ORB_MAX_SPEED / spd
+		}
+		o.pos += o.vel * dt
+	}
+}
+
 // Snuff out every enemy projectile (weelbot bolts, insect venom) overlapping the
 // fireball's box. The fireball passes through unharmed; the projectiles just die.
 @(private = "file")
@@ -668,13 +750,15 @@ fireball_cancel_projectiles :: proc(box: rl.Rectangle, weelbots: []Weelbot, inse
 // Damage the first live enemy the fireball overlaps, returning whether it hit
 // (so the caller can burst the fireball). Mirrors the bullet/enemy collision order.
 @(private = "file")
-fireball_hits_enemy :: proc(box: rl.Rectangle, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect) -> bool {
+fireball_hits_enemy :: proc(p: ^Player, box: rl.Rectangle, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect) -> bool {
 	for &hb in hellbots {
 		if !hb.active || hb.state == .Dead {
 			continue
 		}
 		if rl.CheckCollisionRecs(box, hb.box) {
-			hellbot_damage(&hb, FIREBALL_DAMAGE)
+			if hellbot_damage(&hb, FIREBALL_DAMAGE) {
+				spawn_hol_orbs(p, hellbot_center(hb))
+			}
 			return true
 		}
 	}
@@ -683,7 +767,9 @@ fireball_hits_enemy :: proc(box: rl.Rectangle, hellbots: []Hellbot, weelbots: []
 			continue
 		}
 		if rl.CheckCollisionRecs(box, wb.box) {
-			weelbot_damage(&wb, FIREBALL_DAMAGE)
+			if weelbot_damage(&wb, FIREBALL_DAMAGE) {
+				spawn_hol_orbs(p, weelbot_center(wb))
+			}
 			return true
 		}
 	}
@@ -692,7 +778,9 @@ fireball_hits_enemy :: proc(box: rl.Rectangle, hellbots: []Hellbot, weelbots: []
 			continue
 		}
 		if rl.CheckCollisionRecs(box, it.box) {
-			insect_damage(&it, FIREBALL_DAMAGE)
+			if insect_damage(&it, FIREBALL_DAMAGE) {
+				spawn_hol_orbs(p, insect_center(it))
+			}
 			return true
 		}
 	}
@@ -744,7 +832,7 @@ player_update_bullets :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weel
 			continue
 		}
 		b.pos += b.vel * dt
-		if bullet_hits_hellbot(b, hellbots) || bullet_hits_weelbot(b, weelbots) || bullet_hits_insect(b, insects) {
+		if bullet_hits_hellbot(p, b, hellbots) || bullet_hits_weelbot(p, b, weelbots) || bullet_hits_insect(p, b, insects) {
 			spawn_impact_sparks(p, b.pos, b.vel)
 			b.alive = false
 			continue
@@ -762,14 +850,17 @@ player_update_bullets :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weel
 }
 
 // Test a bullet against every live hellbot, damaging the first one it strikes.
+// A killing blow sheds Hol motes at the corpse.
 @(private = "file")
-bullet_hits_hellbot :: proc(b: Bullet, hellbots: []Hellbot) -> bool {
+bullet_hits_hellbot :: proc(p: ^Player, b: Bullet, hellbots: []Hellbot) -> bool {
 	for &hb in hellbots {
 		if !hb.active || hb.state == .Dead {
 			continue
 		}
 		if rl.CheckCollisionPointRec(b.pos, hb.box) {
-			hellbot_damage(&hb, BULLET_DAMAGE)
+			if hellbot_damage(&hb, BULLET_DAMAGE) {
+				spawn_hol_orbs(p, hellbot_center(hb))
+			}
 			return true
 		}
 	}
@@ -777,14 +868,17 @@ bullet_hits_hellbot :: proc(b: Bullet, hellbots: []Hellbot) -> bool {
 }
 
 // Test a bullet against every live weelbot, damaging the first one it strikes.
+// A killing blow sheds Hol motes at the corpse.
 @(private = "file")
-bullet_hits_weelbot :: proc(b: Bullet, weelbots: []Weelbot) -> bool {
+bullet_hits_weelbot :: proc(p: ^Player, b: Bullet, weelbots: []Weelbot) -> bool {
 	for &wb in weelbots {
 		if !wb.active || wb.state == .Dead {
 			continue
 		}
 		if rl.CheckCollisionPointRec(b.pos, wb.box) {
-			weelbot_damage(&wb, BULLET_DAMAGE)
+			if weelbot_damage(&wb, BULLET_DAMAGE) {
+				spawn_hol_orbs(p, weelbot_center(wb))
+			}
 			return true
 		}
 	}
@@ -792,14 +886,17 @@ bullet_hits_weelbot :: proc(b: Bullet, weelbots: []Weelbot) -> bool {
 }
 
 // Test a bullet against every live insect, damaging the first one it strikes.
+// A killing blow sheds Hol motes at the corpse.
 @(private = "file")
-bullet_hits_insect :: proc(b: Bullet, insects: []Insect) -> bool {
+bullet_hits_insect :: proc(p: ^Player, b: Bullet, insects: []Insect) -> bool {
 	for &it in insects {
 		if !it.active {
 			continue
 		}
 		if rl.CheckCollisionPointRec(b.pos, it.box) {
-			insect_damage(&it, BULLET_DAMAGE)
+			if insect_damage(&it, BULLET_DAMAGE) {
+				spawn_hol_orbs(p, insect_center(it))
+			}
 			return true
 		}
 	}
@@ -964,6 +1061,44 @@ player_draw :: proc(p: Player) {
 		color.a = u8(255 * t)
 		rl.DrawCircleV(s.pos, 0.6 + t, color)
 	}
+
+	player_draw_hol_orbs(p)
+}
+
+// Draw the in-flight Hol motes as glowing white sparks in one additive rlgl batch
+// (a soft cool halo under a hot white core), so streams of them reading toward the
+// player pile up into bright trails the way the flamethrower embers do.
+@(private = "file")
+player_draw_hol_orbs :: proc(p: Player) {
+	rl.BeginBlendMode(.ADDITIVE)
+	rlgl.SetTexture(rlgl.GetTextureIdDefault())
+	rlgl.Begin(rlgl.QUADS)
+	for o in p.hol_orbs {
+		if !o.active {
+			continue
+		}
+		hol_quad(o.pos, HOL_ORB_SIZE * 2.6, HOL_GLOW_COLOR)
+		hol_quad(o.pos, HOL_ORB_SIZE, HOL_CORE_COLOR)
+	}
+	rlgl.End()
+	rlgl.SetTexture(0)
+	rl.EndBlendMode()
+}
+
+// One screen-aligned quad fed into the open rlgl QUADS batch, mapped onto the
+// default white texture so the flat color comes through (cf. the hellbot flames).
+@(private = "file")
+hol_quad :: proc(center: rl.Vector2, size: f32, col: rl.Color) {
+	h := size * 0.5
+	rlgl.Color4ub(col.r, col.g, col.b, col.a)
+	rlgl.TexCoord2f(0, 0)
+	rlgl.Vertex2f(center.x - h, center.y - h)
+	rlgl.TexCoord2f(0, 1)
+	rlgl.Vertex2f(center.x - h, center.y + h)
+	rlgl.TexCoord2f(1, 1)
+	rlgl.Vertex2f(center.x + h, center.y + h)
+	rlgl.TexCoord2f(1, 0)
+	rlgl.Vertex2f(center.x + h, center.y - h)
 }
 
 // The aiming guide: a fixed-length line out from the muzzle along the aim angle,

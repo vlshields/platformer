@@ -155,9 +155,10 @@ weelbots_destroy :: proc(wbs: []Weelbot, assets: ^Weelbot_Assets) {
 // Knock `amount` off this bot's health; crossing zero kicks off the death
 // animation (which plays once, then the bot deactivates). Its in-flight bolts are
 // left to expire on their own so a kill doesn't blink away shots already on the way.
-weelbot_damage :: proc(wb: ^Weelbot, amount: int) {
+// Returns true on the killing blow so the caller can pay out the kill reward.
+weelbot_damage :: proc(wb: ^Weelbot, amount: int) -> (killed: bool) {
 	if wb.state == .Dead || !wb.active {
-		return
+		return false
 	}
 	wb.hp -= amount
 	wb.flash = 1 // pop the white hit-flash
@@ -166,7 +167,9 @@ weelbot_damage :: proc(wb: ^Weelbot, amount: int) {
 		wb.state = .Dead
 		wb.anim_time = 0
 		wb.vel.x = 0
+		killed = true
 	}
+	return killed
 }
 
 weelbot_update :: proc(wb: ^Weelbot, target: rl.Vector2, tm: Tilemap, cam: rl.Camera2D, dt: f32) {

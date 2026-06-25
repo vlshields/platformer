@@ -182,10 +182,11 @@ hellbots_destroy :: proc(hbs: []Hellbot, assets: ^Hellbot_Assets) {
 }
 
 // Knock `amount` off this bot's health; crossing zero kicks off the death
-// animation (which plays once, then the bot deactivates).
-hellbot_damage :: proc(hb: ^Hellbot, amount: int) {
+// animation (which plays once, then the bot deactivates). Returns true on the
+// killing blow so the caller can pay out the kill reward.
+hellbot_damage :: proc(hb: ^Hellbot, amount: int) -> (killed: bool) {
 	if hb.state == .Dead || !hb.active {
-		return
+		return false
 	}
 	hb.hp -= amount
 	hb.flash = 1 // pop the white hit-flash
@@ -195,7 +196,9 @@ hellbot_damage :: proc(hb: ^Hellbot, amount: int) {
 		hb.anim_time = 0
 		hb.attack_timer = 0 // a corpse's flame cone shouldn't keep burning
 		hb.vel.x = 0
+		killed = true
 	}
+	return killed
 }
 
 hellbot_update :: proc(hb: ^Hellbot, target: rl.Vector2, tm: Tilemap, dt: f32) {

@@ -208,6 +208,12 @@ draw_hud :: proc() {
 	}
 	label_x := x + i32(FIREBALL_START_AMMO) * (cr * 2 + gap) + 4
 	rl.DrawText("SPECIALS", label_x, fy, 10, rl.WHITE)
+
+	// Hol currency total, with a small white coin-mote echoing the kill pickups.
+	hy := fy + 14
+	hol_color := rl.Color{235, 245, 255, 255}
+	rl.DrawCircle(x + cr, hy + 5, f32(cr), hol_color)
+	rl.DrawText(rl.TextFormat("HOL  %d", i32(g.player.hol)), x + cr * 2 + gap, hy, 12, hol_color)
 }
 
 // Replacement cursor for mouse/keyboard play. The OS cursor is hidden at init,
