@@ -140,6 +140,13 @@ LASER_GLOW_W :: 3.5
 LASER_GLOW_COLOR :: rl.Color{255, 90, 40, 90}
 LASER_CORE_COLOR :: rl.Color{255, 230, 140, 255}
 
+// Aiming aid: a thin guide line from the muzzle along the current aim, capped
+// with a reticle ring. Shown for both mouse and gamepad (it replaces the OS
+// cursor entirely) so the player always reads the rifle's heading the same way.
+AIM_AID_LEN :: 100.0 // guide-line length out from the muzzle, world px
+AIM_AID_COLOR :: rl.Color{255, 230, 140, 120} // dim tint of the laser core
+AIM_RETICLE_R :: 4.0 // reticle ring radius, world px
+
 // Impact sparks: a quick burst sprayed back off the tile a laser hits.
 MAX_SPARKS :: 128
 SPARKS_PER_HIT :: 6
@@ -718,6 +725,8 @@ player_draw :: proc(p: Player) {
 	rdst := rl.Rectangle{pivot.x + back.x, pivot.y + back.y, FRAME_SIZE, FRAME_SIZE}
 	rl.DrawTexturePro(p.rifle, rsrc, rdst, rorigin, p.aim_angle + climb, rl.WHITE)
 
+	player_draw_aim_aid(p)
+
 	for b in p.bullets {
 		if b.alive {
 			draw_bullet_laser(b)
@@ -734,6 +743,20 @@ player_draw :: proc(p: Player) {
 		color.a = u8(255 * t)
 		rl.DrawCircleV(s.pos, 0.6 + t, color)
 	}
+}
+
+// The aiming guide: a fixed-length line out from the muzzle along the aim angle,
+// ending in a reticle ring. The same overlay serves mouse and gamepad, so we no
+// longer draw the OS cursor (hidden at init) -- this is the only aim indicator.
+@(private = "file")
+player_draw_aim_aid :: proc(p: Player) {
+	rad := math.to_radians(p.aim_angle)
+	dir := rl.Vector2{math.cos(rad), math.sin(rad)}
+	origin := player_rifle_pivot(p) + dir * RIFLE_BARREL_LEN
+	end := origin + dir * AIM_AID_LEN
+	rl.DrawLineEx(origin, end, 1, AIM_AID_COLOR)
+	rl.DrawRing(end, AIM_RETICLE_R - 1, AIM_RETICLE_R, 0, 360, 24, AIM_AID_COLOR)
+	rl.DrawCircleV(end, 1, AIM_AID_COLOR)
 }
 
 // A laser bolt: a hot core line wrapped in a translucent glow, capped with a

@@ -29,6 +29,7 @@ init :: proc() {
 	g.run = true
 	rl.SetConfigFlags({.WINDOW_RESIZABLE, .VSYNC_HINT})
 	rl.InitWindow(WINDOW_W, WINDOW_H, "Platformer")
+	rl.HideCursor() // the aiming aid replaces the cursor as the mouse's aim indicator
 
 	input_init()
 
@@ -112,6 +113,8 @@ update :: proc() {
 	draw_hud()
 	if g.game_over {
 		draw_game_over()
+	} else {
+		draw_cursor()
 	}
 	rl.DrawFPS(10, 10)
 	rl.EndDrawing()
@@ -185,6 +188,21 @@ draw_hud :: proc() {
 	rl.DrawRectangle(x - 2, ay - 2, w + 4, h + 4, {0, 0, 0, 160})
 	rl.DrawRectangle(x, ay, i32(f32(w) * afrac), h, {70, 150, 240, 255})
 	rl.DrawText(rl.TextFormat("AURA %d/%d", i32(g.player.aura), i32(AURA_MAX)), x + 6, ay + 2, 10, rl.WHITE)
+}
+
+// Replacement cursor for mouse/keyboard play. The OS cursor is hidden at init,
+// so when the mouse is the active device we draw our own crosshair reticle at the
+// pointer in screen space -- the in-world aiming aid shows the rifle's heading,
+// while this shows exactly where the cursor sits. On gamepad there's no cursor.
+CURSOR_COLOR :: rl.Color{255, 230, 140, 220}
+CURSOR_R :: 7.0 // reticle ring radius, screen px
+draw_cursor :: proc() {
+	if input.device != .Mouse_Keyboard {
+		return
+	}
+	m := rl.GetMousePosition()
+	rl.DrawRing(m, CURSOR_R - 1, CURSOR_R, 0, 360, 32, CURSOR_COLOR)
+	rl.DrawCircleV(m, 1.5, CURSOR_COLOR)
 }
 
 // Full-screen death overlay with a restart prompt.
