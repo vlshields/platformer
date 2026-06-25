@@ -38,6 +38,18 @@ INSECT_STEER_DAMP :: 6.0 // higher == snappier course corrections
 INSECT_BOB_AMP :: 5.0 // hover bob amplitude, px
 INSECT_BOB_FREQ :: 3.0 // hover bob rate, rad/s
 
+// Per-insect scatter on the hover point so a swarm fans out around the player
+// instead of stacking on one spot -- this also varies each one's effective
+// attack distance, so they don't all open fire at the same range.
+INSECT_HOVER_SPREAD :: 70.0 // horizontal jitter of the hover point, +/- px
+INSECT_HOVER_HEIGHT_VARY :: 30.0 // vertical jitter of the hover point, +/- px
+
+// While engaged the insect weaves side-to-side like a real harrying bug rather
+// than parking dead-still. Each one gets a randomized phase and rate so the
+// swarm's weave never syncs up.
+INSECT_SWAY_AMP :: 22.0 // horizontal weave amplitude while attacking, px
+INSECT_SWAY_FREQ :: 2.2 // base weave rate, rad/s (jittered per insect)
+
 // Aggro is sticky once the player is both within sight range and on screen.
 // ATTACK_RANGE is how close (straight-line) the player must be before it spits.
 INSECT_SIGHT_RANGE :: 360.0
@@ -75,6 +87,9 @@ Insect :: struct {
 	flash:         f32, // 1 on taking a hit, decays to 0 (white hit-flash)
 	anim_time:     f32,
 	bob_phase:     f32, // advances each frame to drive the hover bob
+	hover_offset:  rl.Vector2, // per-insect scatter so a swarm fans out instead of stacking
+	sway_phase:    f32, // advances while aggroed to drive the side-to-side weave
+	sway_freq:     f32, // this insect's weave rate, jittered off INSECT_SWAY_FREQ
 	aggro:         bool,
 	fire_cooldown: f32, // > 0 while the trigger is locked out
 	venom:         [INSECT_MAX_VENOM]Bullet,
@@ -124,6 +139,14 @@ insects_reset :: proc(ins: []Insect, spawns: []rl.Vector2) {
 			// Desync swarms so they don't all fire on the same frame.
 			fire_cooldown = f32(rl.GetRandomValue(0, 100)) / 100 * INSECT_ATTACK_COOLDOWN,
 			bob_phase     = f32(rl.GetRandomValue(0, 628)) / 100, // 0..2pi
+			// Scatter each insect's hover point so a swarm spreads out, and desync
+			// its weave so they don't all bob in lockstep.
+			hover_offset  = {
+				f32(rl.GetRandomValue(-100, 100)) / 100 * INSECT_HOVER_SPREAD,
+				f32(rl.GetRandomValue(-100, 100)) / 100 * INSECT_HOVER_HEIGHT_VARY,
+			},
+			sway_phase    = f32(rl.GetRandomValue(0, 628)) / 100, // 0..2pi
+			sway_freq     = INSECT_SWAY_FREQ * (f32(rl.GetRandomValue(75, 125)) / 100),
 		}
 	}
 }
@@ -172,6 +195,9 @@ insect_update :: proc(it: ^Insect, target: rl.Vector2, tm: Tilemap, cam: rl.Came
 	it.fire_cooldown = max(0, it.fire_cooldown - dt)
 	it.anim_time += dt
 	it.bob_phase += dt
+	if it.aggro {
+		it.sway_phase += dt
+	}
 
 	center := insect_center(it^)
 	to_target := target - center
@@ -187,8 +213,18 @@ insect_update :: proc(it: ^Insect, target: rl.Vector2, tm: Tilemap, cam: rl.Came
 
 	// Steer toward a hover point: above the player when aggroed, else above home.
 	// A bob on the Y keeps it visibly floating instead of locking dead-still.
+	// When aggroed the point is scattered by this insect's hover_offset (so a
+	// swarm fans out) and swept side-to-side by a per-insect weave (so it harries
+	// rather than parks).
 	bob := math.sin(it.bob_phase * INSECT_BOB_FREQ) * INSECT_BOB_AMP
-	hover := it.aggro ? rl.Vector2{target.x, target.y - INSECT_HOVER_HEIGHT} : it.home
+	hover := it.home
+	if it.aggro {
+		sway := math.sin(it.sway_phase * it.sway_freq) * INSECT_SWAY_AMP
+		hover = {
+			target.x + it.hover_offset.x + sway,
+			target.y - INSECT_HOVER_HEIGHT + it.hover_offset.y,
+		}
+	}
 	hover.y += bob
 
 	to_hover := hover - center
