@@ -40,7 +40,8 @@ Input_Device :: enum {
 }
 
 Input :: struct {
-	device: Input_Device,
+	device:       Input_Device,
+	special_held: bool, // last frame's left-trigger state, for special-attack edge detection
 }
 
 input: Input
@@ -97,16 +98,26 @@ input_jump_pressed :: proc() -> bool {
 	return rl.IsGamepadButtonPressed(GAMEPAD_ID, .RIGHT_FACE_DOWN)
 }
 
-// Dash edge: shift, or the left shoulder / right face button (B / circle) -- two
-// reachable spots so it's easy to flick a dodge with the thumb still on a stick.
+// Dash edge: shift, or the right face button (B / circle) -- reachable with the
+// thumb still resting near the face buttons for a quick dodge flick.
 input_dash_pressed :: proc() -> bool {
 	if rl.IsKeyPressed(.LEFT_SHIFT) || rl.IsKeyPressed(.RIGHT_SHIFT) {
 		return true
 	}
-	return(
-		rl.IsGamepadButtonPressed(GAMEPAD_ID, .LEFT_TRIGGER_1) ||
-		rl.IsGamepadButtonPressed(GAMEPAD_ID, .RIGHT_FACE_RIGHT) \
-	)
+	return rl.IsGamepadButtonPressed(GAMEPAD_ID, .RIGHT_FACE_RIGHT)
+}
+
+// Special-attack edge (fireball): right mouse button, or the gamepad's left
+// trigger. The trigger is an analog axis, so we edge-detect it ourselves against
+// last frame's state (the mouse button is already edge-detected by raylib).
+input_special_pressed :: proc() -> bool {
+	pressed := rl.IsMouseButtonPressed(.RIGHT)
+	down := rl.GetGamepadAxisMovement(GAMEPAD_ID, .LEFT_TRIGGER) > TRIGGER_THRESHOLD
+	if down && !input.special_held {
+		pressed = true
+	}
+	input.special_held = down
+	return pressed
 }
 
 // Restart edge for the game-over screen: keyboard or the gamepad start button.
@@ -175,7 +186,6 @@ gamepad_input_active :: proc() -> bool {
 	return(
 		rl.IsGamepadButtonDown(GAMEPAD_ID, .RIGHT_FACE_DOWN) ||
 		rl.IsGamepadButtonDown(GAMEPAD_ID, .RIGHT_FACE_RIGHT) ||
-		rl.IsGamepadButtonDown(GAMEPAD_ID, .LEFT_TRIGGER_1) ||
 		rl.IsGamepadButtonDown(GAMEPAD_ID, .MIDDLE_RIGHT) \
 	)
 }

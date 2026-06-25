@@ -188,6 +188,26 @@ draw_hud :: proc() {
 	rl.DrawRectangle(x - 2, ay - 2, w + 4, h + 4, {0, 0, 0, 160})
 	rl.DrawRectangle(x, ay, i32(f32(w) * afrac), h, {70, 150, 240, 255})
 	rl.DrawText(rl.TextFormat("AURA %d/%d", i32(g.player.aura), i32(AURA_MAX)), x + 6, ay + 2, 10, rl.WHITE)
+
+	// Special-attack charges as a row of pips (filled = available, hollow = spent),
+	// generic so the readout doesn't bake in any one attack's name. A "SPECIALS"
+	// label sits to the right of the pips.
+	fy := ay + h + 6
+	cr: i32 = 4 // pip radius
+	gap: i32 = 4 // space between pips
+	pip_color := rl.Color{255, 150, 60, 255}
+	for i in 0 ..< FIREBALL_START_AMMO {
+		center := rl.Vector2{f32(x + cr + i32(i) * (cr * 2 + gap)), f32(fy + cr)}
+		if i < g.player.fireballs_left {
+			rl.DrawCircleV(center, f32(cr), pip_color)
+		} else {
+			dim := pip_color
+			dim.a = 110
+			rl.DrawRing(center, f32(cr) - 1.5, f32(cr), 0, 360, 16, dim)
+		}
+	}
+	label_x := x + i32(FIREBALL_START_AMMO) * (cr * 2 + gap) + 4
+	rl.DrawText("SPECIALS", label_x, fy, 10, rl.WHITE)
 }
 
 // Replacement cursor for mouse/keyboard play. The OS cursor is hidden at init,

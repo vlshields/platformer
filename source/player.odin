@@ -62,6 +62,16 @@ Bullet :: struct {
 	alive: bool,
 }
 
+// The special attack: a giant fireball lobbed along the aim. It barrels through
+// enemy fire, snuffing out any projectile it overlaps, and bursts on the first
+// enemy or wall it reaches -- a heavy hit for a limited stock of charges.
+Fireball :: struct {
+	pos:       rl.Vector2,
+	vel:       rl.Vector2,
+	anim_time: f32, // drives the looping flame animation
+	alive:     bool,
+}
+
 // A spark thrown off when a laser splashes against a solid tile. `life` counts
 // down; the spark is free when it reaches zero.
 Spark :: struct {
@@ -102,6 +112,10 @@ Player :: struct {
 	fire_timer:    f32,
 	gun_recoil:    f32, // 0..1 rifle recoil, spikes on fire and decays
 	bullets:       [MAX_BULLETS]Bullet,
+	fireballs:      [MAX_FIREBALLS]Fireball,
+	fireballs_left: int, // remaining special-attack charges
+	fireball_tex:   rl.Texture2D,
+	fire_particles: [MAX_FIRE_PARTICLES]Spark, // embers from fireball detonations
 	sparks:        [MAX_SPARKS]Spark,
 	dash_timer:    f32, // > 0 while the dash burst is active
 	dash_cooldown: f32, // > 0 while the dash is locked out
@@ -125,6 +139,31 @@ AIM_LIMIT :: 85.0
 MAX_BULLETS :: 64
 BULLET_SPEED :: 460.0
 FIRE_COOLDOWN :: 0.14 // seconds between shots
+
+// Fireball special: a 16x16 flame sprite (4 frames) that flies along the aim,
+// cancels enemy projectiles it passes over, and detonates for FIREBALL_DAMAGE on
+// the first enemy or solid tile. The player carries a small stock of charges.
+FIREBALL_START_AMMO :: 6
+FIREBALL_DAMAGE :: 20
+MAX_FIREBALLS :: 4 // in-flight fireballs (stock is the real limit; this caps overlap)
+FIREBALL_SPEED :: 300.0
+FIREBALL_SIZE :: 16.0 // the sprite (and collision box) is 16x16 world px
+FIREBALL_HALF :: FIREBALL_SIZE / 2
+FIREBALL_FRAMES :: 4
+FIREBALL_FPS :: 14.0
+
+// Fireball detonation burst: a spray of fat, fiery embers thrown out when a
+// fireball bursts on an enemy or wall. Bigger and longer-lived than the laser's
+// impact sparks, and lobbed in all directions from the point of impact.
+MAX_FIRE_PARTICLES :: 96
+FIRE_BURST_COUNT :: 16 // embers per detonation
+FIRE_PARTICLE_SPEED :: 160.0 // px/s, scaled by a random 0.3..1.0 per ember
+FIRE_PARTICLE_LIFE :: 0.5 // seconds, scaled by a random 0.6..1.0 per ember
+FIRE_PARTICLE_GRAVITY :: 220.0 // px/s^2, so embers arc down as they fade
+FIRE_PARTICLE_DRAG :: 3.0 // velocity damping/sec, gives the burst a puffed-out feel
+FIRE_PARTICLE_SIZE :: 3.6 // base ember radius (laser sparks are ~1.6), world px
+FIRE_GLOW_COLOR :: rl.Color{255, 110, 30, 130} // translucent outer flame
+FIRE_CORE_COLOR :: rl.Color{255, 225, 130, 255} // hot inner core
 
 // Each shot kicks the rifle: a normalized 0..1 recoil that spikes to 1 on fire
 // and decays, driving a barrel-ward pushback and an upward muzzle climb in draw.
@@ -176,12 +215,14 @@ player_init :: proc(p: ^Player, spawn: rl.Vector2) {
 	// the clip lands on its final pose right as the burst ends.
 	p.anims[.Dash] = {rl.LoadTexture("assets/sprites/player/player_dash.png"), 8, 31, false}
 	p.rifle = rl.LoadTexture("assets/sprites/player/player_rifle.png")
+	p.fireball_tex = rl.LoadTexture("assets/sprites/player/player_base_special_attack.png")
 
 	// Spawn point is a Tiled "point": place the box so its feet rest there.
 	p.spawn = spawn
 	p.box = {spawn.x - HITBOX_W / 2, spawn.y - HITBOX_H, HITBOX_W, HITBOX_H}
 	p.hp = PLAYER_MAX_HP
 	p.aura = AURA_MAX
+	p.fireballs_left = FIREBALL_START_AMMO
 	p.state = .Idle
 }
 
@@ -205,6 +246,9 @@ player_reset :: proc(p: ^Player) {
 	p.invuln_timer = 0
 	p.afterimage_t = 0
 	p.bullets = {}
+	p.fireballs = {}
+	p.fireballs_left = FIREBALL_START_AMMO
+	p.fire_particles = {}
 	p.sparks = {}
 	p.afterimages = {}
 }
@@ -300,6 +344,7 @@ player_destroy :: proc(p: ^Player) {
 		rl.UnloadTexture(anim.texture)
 	}
 	rl.UnloadTexture(p.rifle)
+	rl.UnloadTexture(p.fireball_tex)
 }
 
 player_update :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, camera: rl.Camera2D, dt: f32) {
@@ -497,7 +542,161 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 		p.fire_timer = FIRE_COOLDOWN
 	}
 
+	// The fireball special fires on press from a limited stock, in air or on ground.
+	if input_special_pressed() && p.fireballs_left > 0 {
+		player_fire_fireball(p)
+		p.fireballs_left -= 1
+	}
+
 	player_update_bullets(p, tm, hellbots, weelbots, insects, dt)
+	player_update_fireballs(p, tm, hellbots, weelbots, insects, dt)
+}
+
+// Launch a fireball from the muzzle along the current aim, reusing the first free
+// slot in the pool. (The real cap on output is the player's charge stock.)
+@(private = "file")
+player_fire_fireball :: proc(p: ^Player) {
+	rad := math.to_radians(p.aim_angle)
+	dir := rl.Vector2{math.cos(rad), math.sin(rad)}
+	muzzle := player_rifle_pivot(p^) + dir * RIFLE_BARREL_LEN
+	for &f in p.fireballs {
+		if !f.alive {
+			f = {pos = muzzle, vel = dir * FIREBALL_SPEED, alive = true}
+			return
+		}
+	}
+}
+
+// Advance every live fireball. Along the way it snuffs out any enemy projectile it
+// overlaps (without spending itself), and it bursts -- dealing FIREBALL_DAMAGE --
+// on the first enemy it strikes or the first solid tile, also expiring off-map.
+@(private = "file")
+player_update_fireballs :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, dt: f32) {
+	map_w := tilemap_pixel_width(tm)
+	map_h := tilemap_pixel_height(tm)
+	for &f in p.fireballs {
+		if !f.alive {
+			continue
+		}
+		f.anim_time += dt
+		f.pos += f.vel * dt
+		box := rl.Rectangle{f.pos.x - FIREBALL_HALF, f.pos.y - FIREBALL_HALF, FIREBALL_SIZE, FIREBALL_SIZE}
+
+		// Cancel enemy fire caught in the fireball's footprint; the fireball lives on.
+		fireball_cancel_projectiles(box, weelbots, insects)
+
+		// Detonate on the first enemy hit, throwing the ember burst at the impact.
+		if fireball_hits_enemy(box, hellbots, weelbots, insects) {
+			spawn_fire_burst(p, f.pos)
+			f.alive = false
+			continue
+		}
+
+		tx := tile_floor(f.pos.x, f32(tm.tile_w))
+		ty := tile_floor(f.pos.y, f32(tm.tile_h))
+		if tilemap_is_solid(tm, tx, ty) {
+			spawn_fire_burst(p, f.pos)
+			f.alive = false
+		} else if f.pos.x < -FIREBALL_SIZE ||
+		   f.pos.y < -FIREBALL_SIZE ||
+		   f.pos.x > map_w + FIREBALL_SIZE ||
+		   f.pos.y > map_h + FIREBALL_SIZE {
+			f.alive = false // left the world quietly; no burst off-map
+		}
+	}
+	player_update_fire_particles(p, dt)
+}
+
+// Throw a ring of fiery embers out from a detonation point, each at a random
+// angle, speed, and lifetime so the burst looks chaotic rather than uniform.
+@(private = "file")
+spawn_fire_burst :: proc(p: ^Player, at: rl.Vector2) {
+	spawned := 0
+	for &s in p.fire_particles {
+		if s.life > 0 {
+			continue
+		}
+		ang := math.to_radians(f32(rl.GetRandomValue(0, 359)))
+		spd := FIRE_PARTICLE_SPEED * f32(rl.GetRandomValue(30, 100)) / 100
+		s = {
+			pos  = at,
+			vel  = {math.cos(ang), math.sin(ang)} * spd,
+			life = FIRE_PARTICLE_LIFE * f32(rl.GetRandomValue(60, 100)) / 100,
+		}
+		spawned += 1
+		if spawned >= FIRE_BURST_COUNT {
+			break
+		}
+	}
+}
+
+// Age every live ember: drag bleeds its speed, gravity arcs it down, and its life
+// counts toward zero (which both retires it and drives its fade/shrink in draw).
+@(private = "file")
+player_update_fire_particles :: proc(p: ^Player, dt: f32) {
+	for &s in p.fire_particles {
+		if s.life <= 0 {
+			continue
+		}
+		s.life -= dt
+		s.vel *= 1 - min(FIRE_PARTICLE_DRAG * dt, 1)
+		s.vel.y += FIRE_PARTICLE_GRAVITY * dt
+		s.pos += s.vel * dt
+	}
+}
+
+// Snuff out every enemy projectile (weelbot bolts, insect venom) overlapping the
+// fireball's box. The fireball passes through unharmed; the projectiles just die.
+@(private = "file")
+fireball_cancel_projectiles :: proc(box: rl.Rectangle, weelbots: []Weelbot, insects: []Insect) {
+	for &wb in weelbots {
+		for &b in wb.bullets {
+			if b.alive && rl.CheckCollisionPointRec(b.pos, box) {
+				b.alive = false
+			}
+		}
+	}
+	for &it in insects {
+		for &b in it.venom {
+			if b.alive && rl.CheckCollisionPointRec(b.pos, box) {
+				b.alive = false
+			}
+		}
+	}
+}
+
+// Damage the first live enemy the fireball overlaps, returning whether it hit
+// (so the caller can burst the fireball). Mirrors the bullet/enemy collision order.
+@(private = "file")
+fireball_hits_enemy :: proc(box: rl.Rectangle, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect) -> bool {
+	for &hb in hellbots {
+		if !hb.active || hb.state == .Dead {
+			continue
+		}
+		if rl.CheckCollisionRecs(box, hb.box) {
+			hellbot_damage(&hb, FIREBALL_DAMAGE)
+			return true
+		}
+	}
+	for &wb in weelbots {
+		if !wb.active {
+			continue
+		}
+		if rl.CheckCollisionRecs(box, wb.box) {
+			weelbot_damage(&wb, FIREBALL_DAMAGE)
+			return true
+		}
+	}
+	for &it in insects {
+		if !it.active {
+			continue
+		}
+		if rl.CheckCollisionRecs(box, it.box) {
+			insect_damage(&it, FIREBALL_DAMAGE)
+			return true
+		}
+	}
+	return false
 }
 
 // World-space rifle pivot: the gun's centerline at the player's hands. During the
@@ -733,6 +932,28 @@ player_draw :: proc(p: Player) {
 		}
 	}
 
+	for f in p.fireballs {
+		if f.alive {
+			draw_fireball(f, p.fireball_tex)
+		}
+	}
+
+	// Detonation embers: a fat translucent flame over a hot core, both fading and
+	// shrinking as the ember burns out.
+	for s in p.fire_particles {
+		if s.life <= 0 {
+			continue
+		}
+		t := clamp(s.life / FIRE_PARTICLE_LIFE, 0, 1)
+		r := FIRE_PARTICLE_SIZE * (0.4 + 0.6 * t)
+		glow := FIRE_GLOW_COLOR
+		glow.a = u8(f32(FIRE_GLOW_COLOR.a) * t)
+		rl.DrawCircleV(s.pos, r * 1.8, glow)
+		core := FIRE_CORE_COLOR
+		core.a = u8(255 * t)
+		rl.DrawCircleV(s.pos, r, core)
+	}
+
 	// Impact sparks fade and shrink as their life runs out.
 	for s in p.sparks {
 		if s.life <= 0 {
@@ -769,6 +990,18 @@ draw_bullet_laser :: proc(b: Bullet) {
 	rl.DrawLineEx(tail, b.pos, LASER_GLOW_W, LASER_GLOW_COLOR)
 	rl.DrawLineEx(tail, b.pos, LASER_CORE_W, LASER_CORE_COLOR)
 	rl.DrawCircleV(b.pos, LASER_CORE_W, rl.WHITE)
+}
+
+// A fireball: the 16x16 flame sprite animated through its frames and rotated to
+// point along its travel (the sheet faces right at 0 degrees), drawn centered on
+// the projectile's position.
+@(private = "file")
+draw_fireball :: proc(f: Fireball, tex: rl.Texture2D) {
+	frame := int(f.anim_time * FIREBALL_FPS) % FIREBALL_FRAMES
+	src := rl.Rectangle{f32(frame) * FIREBALL_SIZE, 0, FIREBALL_SIZE, FIREBALL_SIZE}
+	dst := rl.Rectangle{f.pos.x, f.pos.y, FIREBALL_SIZE, FIREBALL_SIZE}
+	angle := math.to_degrees(math.atan2(f.vel.y, f.vel.x))
+	rl.DrawTexturePro(tex, src, dst, {FIREBALL_HALF, FIREBALL_HALF}, angle, rl.WHITE)
 }
 
 player_center :: proc(p: Player) -> rl.Vector2 {
