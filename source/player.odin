@@ -46,6 +46,7 @@ Anim_State :: enum {
 	Jump,
 	Fall,
 	Land,
+	Dash,
 }
 
 Animation :: struct {
@@ -162,6 +163,9 @@ player_init :: proc(p: ^Player, spawn: rl.Vector2) {
 	p.anims[.Jump] = {rl.LoadTexture("assets/sprites/player/player_jump.png"), 4, 12, false}
 	p.anims[.Fall] = {rl.LoadTexture("assets/sprites/player/player_falling.png"), 4, 10, false}
 	p.anims[.Land] = {rl.LoadTexture("assets/sprites/player/player_land.png"), 12, 24, false}
+	// 8 frames played once across the dash burst: 8 / DASH_DURATION ~= 30.8 fps, so
+	// the clip lands on its final pose right as the burst ends.
+	p.anims[.Dash] = {rl.LoadTexture("assets/sprites/player/player_dash.png"), 8, 31, false}
 	p.rifle = rl.LoadTexture("assets/sprites/player/player_rifle.png")
 
 	// Spawn point is a Tiled "point": place the box so its feet rest there.
@@ -310,7 +314,7 @@ player_update :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []
 
 	// --- animation state ---
 	hard_landing := was_airborne && p.on_ground && impact_speed > LAND_MIN_SPEED
-	new_state := player_pick_state(p^, hard_landing)
+	new_state := player_pick_state(p^, hard_landing, dashing)
 	if new_state != p.state {
 		p.state = new_state
 		p.anim_time = 0
@@ -690,7 +694,11 @@ player_center :: proc(p: Player) -> rl.Vector2 {
 // --- internals ---------------------------------------------------------------
 
 @(private = "file")
-player_pick_state :: proc(p: Player, hard_landing: bool) -> Anim_State {
+player_pick_state :: proc(p: Player, hard_landing: bool, dashing: bool) -> Anim_State {
+	// The dash burst owns the sprite for its whole duration, on ground or in air.
+	if dashing {
+		return .Dash
+	}
 	if !p.on_ground {
 		return p.vel.y < 0 ? .Jump : .Fall
 	}
