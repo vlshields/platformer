@@ -87,6 +87,8 @@ Player :: struct {
 	aura:          f32, // shield buffer, 0..AURA_MAX; soaks damage before HP
 	aura_delay:    f32, // > 0 while the aura is locked out of recharging
 	burn_tick:     f32, // counts down between flamethrower damage ticks
+	venom_timer:   f32, // > 0 while insect poison is ticking down
+	venom_tick:    f32, // counts down between poison damage ticks
 	vel:           rl.Vector2,
 	on_ground:     bool,
 	facing_left:   bool,
@@ -185,6 +187,8 @@ player_reset :: proc(p: ^Player) {
 	p.aura = AURA_MAX
 	p.aura_delay = 0
 	p.burn_tick = 0
+	p.venom_timer = 0
+	p.venom_tick = 0
 	p.state = .Idle
 	p.jumps_left = MAX_JUMPS
 	p.fire_timer = 0
@@ -245,6 +249,42 @@ player_apply_burn :: proc(p: ^Player, burning: bool, dt: f32) {
 	if p.burn_tick <= 0 {
 		player_damage(p, HELLBOT_FLAME_TICK_DAMAGE)
 		p.burn_tick = HELLBOT_FLAME_TICK_INTERVAL
+	}
+}
+
+// Take an insect's venom glob. The impact bite is soaked by the aura like any
+// hit. The lingering poison, though, only takes hold if the shield was down on
+// impact ("if the shield is active, the DOT does not occur") -- a raised aura
+// keeps the venom out of the bloodstream entirely. A fresh hit refreshes the
+// poison's duration rather than stacking.
+player_hit_by_venom :: proc(p: ^Player) {
+	if player_is_invulnerable(p^) {
+		return
+	}
+	shielded := p.aura > 0
+	player_damage(p, INSECT_VENOM_IMPACT_DAMAGE)
+	if !shielded {
+		p.venom_timer = INSECT_VENOM_DOT_DURATION
+		p.venom_tick = INSECT_VENOM_DOT_INTERVAL
+	}
+}
+
+// Tick the venom poison. It bites a fixed bite of damage at a steady interval and
+// bypasses the aura (it's already in the blood), straight into HP. I-frames (a
+// dash) pause the bite but don't cure it. HP never drops the player below the
+// game-over check, which acts on the death in update().
+player_apply_venom :: proc(p: ^Player, dt: f32) {
+	if p.venom_timer <= 0 {
+		return
+	}
+	p.venom_timer = max(0, p.venom_timer - dt)
+	if player_is_invulnerable(p^) {
+		return
+	}
+	p.venom_tick -= dt
+	if p.venom_tick <= 0 {
+		p.hp = max(0, p.hp - INSECT_VENOM_DOT_DAMAGE)
+		p.venom_tick = INSECT_VENOM_DOT_INTERVAL
 	}
 }
 
@@ -638,7 +678,13 @@ player_draw :: proc(p: Player) {
 		FRAME_SIZE,
 		FRAME_SIZE,
 	}
-	rl.DrawTexturePro(anim.texture, src, dst, {}, 0, rl.WHITE)
+	// While poisoned, pulse the body toward a sickly green so the venom reads.
+	body_tint := rl.WHITE
+	if p.venom_timer > 0 {
+		pulse := 0.5 + 0.5 * math.sin(p.venom_timer * 18)
+		body_tint = {u8(180 + 75 * (1 - pulse)), 255, u8(180 + 75 * (1 - pulse)), 255}
+	}
+	rl.DrawTexturePro(anim.texture, src, dst, {}, 0, body_tint)
 
 	// Rifle overlay, rotated to the aim angle about its pivot. When facing left
 	// we flip the frame vertically (and mirror the pivot's row) so the gun stays

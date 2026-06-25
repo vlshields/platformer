@@ -18,6 +18,14 @@ Tile_Layer :: struct {
 	gids: []u32, // width*height, row-major, 0 == empty
 }
 
+// A rectangular trigger that warps the player to another level when they step
+// into it. `target` is the bare level name from the Tiled `transport_to`
+// property (e.g. "level2a"); the loader resolves it to a map path.
+Exit_Zone :: struct {
+	rect:   rl.Rectangle, // trigger bounds, in world pixels
+	target: string, // destination level name, owned/cloned
+}
+
 Tilemap :: struct {
 	width, height:         int, // in tiles
 	tile_w, tile_h:        int, // in pixels
@@ -29,6 +37,8 @@ Tilemap :: struct {
 	spawn:                 rl.Vector2, // player spawn point, in pixels
 	hellbot_spawns:        []rl.Vector2, // hellbot spawn points, in pixels
 	weelbot_spawns:        []rl.Vector2, // weelbot spawn points, in pixels
+	insect_spawns:         []rl.Vector2, // insect spawn points, in pixels
+	exits:                 []Exit_Zone, // level-transition trigger zones
 }
 
 tilemap_load :: proc(tmx_path: string, allocator := context.allocator) -> (tm: Tilemap, ok: bool) {
@@ -94,53 +104,85 @@ tilemap_load :: proc(tmx_path: string, allocator := context.allocator) -> (tm: T
 		tm.solid = make([]bool, tile_count)
 	}
 
-	tm.spawn, tm.hellbot_spawns, tm.weelbot_spawns = parse_objects(doc, map_id)
+	parse_objects(doc, map_id, &tm)
 
 	ok = true
 	return
 }
 
-// Walk the Tiled object layer once, pulling out the player spawn point and every
-// enemy spawn point. Each object is a Tiled "point", so its x/y is the pixel
-// position the corresponding entity's feet should rest on.
+// Walk every Tiled object group, pulling out the player spawn, each enemy spawn
+// point, and the level-transition exit zones. Spawn objects are Tiled "points",
+// so their x/y is the pixel position the entity's feet rest on; exits are
+// rectangles, so x/y is the top-left corner with an explicit width/height.
 @(private = "file")
-parse_objects :: proc(
-	doc: ^xml.Document,
-	map_id: xml.Element_ID,
-) -> (
-	player_spawn: rl.Vector2,
-	hellbots: []rl.Vector2,
-	weelbots: []rl.Vector2,
-) {
-	spawns := make([dynamic]rl.Vector2)
-	weelbot_spawns := make([dynamic]rl.Vector2)
-	group_id, has_group := xml.find_child_by_ident(doc, map_id, "objectgroup")
-	if !has_group {
-		return {}, spawns[:], weelbot_spawns[:]
-	}
-	nth := 0
+parse_objects :: proc(doc: ^xml.Document, map_id: xml.Element_ID, tm: ^Tilemap) {
+	hellbots := make([dynamic]rl.Vector2)
+	weelbots := make([dynamic]rl.Vector2)
+	insects := make([dynamic]rl.Vector2)
+	exits := make([dynamic]Exit_Zone)
+
+	group_nth := 0
 	for {
-		obj_id, found := xml.find_child_by_ident(doc, group_id, "object", nth)
-		if !found {
+		group_id, has_group := xml.find_child_by_ident(doc, map_id, "objectgroup", group_nth)
+		if !has_group {
 			break
 		}
-		nth += 1
-		name, _ := xml.find_attribute_val_by_key(doc, obj_id, "name")
-		xs, _ := xml.find_attribute_val_by_key(doc, obj_id, "x")
-		ys, _ := xml.find_attribute_val_by_key(doc, obj_id, "y")
-		x, _ := strconv.parse_f64(xs)
-		y, _ := strconv.parse_f64(ys)
-		pos := rl.Vector2{f32(x), f32(y)}
-		switch name {
-		case "Player":
-			player_spawn = pos
-		case "Enemy_Hellbot":
-			append(&spawns, pos)
-		case "Enemy_weelbot":
-			append(&weelbot_spawns, pos)
+		group_nth += 1
+
+		nth := 0
+		for {
+			obj_id, found := xml.find_child_by_ident(doc, group_id, "object", nth)
+			if !found {
+				break
+			}
+			nth += 1
+			name, _ := xml.find_attribute_val_by_key(doc, obj_id, "name")
+			type, _ := xml.find_attribute_val_by_key(doc, obj_id, "type")
+			x := xml_attr_f32(doc, obj_id, "x")
+			y := xml_attr_f32(doc, obj_id, "y")
+
+			if type == "Exit" {
+				target, has_target := object_property(doc, obj_id, "transport_to")
+				if has_target {
+					rect := rl.Rectangle {
+						x,
+						y,
+						xml_attr_f32(doc, obj_id, "width"),
+						xml_attr_f32(doc, obj_id, "height"),
+					}
+					append(&exits, Exit_Zone{rect = rect, target = strings.clone(target)})
+				}
+				continue
+			}
+
+			pos := rl.Vector2{x, y}
+			switch name {
+			case "Player":
+				tm.spawn = pos
+			case "Enemy_Hellbot":
+				append(&hellbots, pos)
+			case "Enemy_weelbot":
+				append(&weelbots, pos)
+			case "Enemy_insect":
+				append(&insects, pos)
+			}
 		}
 	}
-	return player_spawn, spawns[:], weelbot_spawns[:]
+
+	tm.hellbot_spawns = hellbots[:]
+	tm.weelbot_spawns = weelbots[:]
+	tm.insect_spawns = insects[:]
+	tm.exits = exits[:]
+}
+
+// First exit zone the player's box overlaps, if any. Drives level transitions.
+tilemap_player_exit :: proc(tm: Tilemap, player_box: rl.Rectangle) -> (target: string, ok: bool) {
+	for exit in tm.exits {
+		if rl.CheckCollisionRecs(player_box, exit.rect) {
+			return exit.target, true
+		}
+	}
+	return "", false
 }
 
 tilemap_destroy :: proc(tm: ^Tilemap) {
@@ -153,6 +195,11 @@ tilemap_destroy :: proc(tm: ^Tilemap) {
 	delete(tm.solid)
 	delete(tm.hellbot_spawns)
 	delete(tm.weelbot_spawns)
+	delete(tm.insect_spawns)
+	for exit in tm.exits {
+		delete(exit.target)
+	}
+	delete(tm.exits)
 }
 
 tilemap_pixel_width :: proc(tm: Tilemap) -> f32 {
@@ -321,6 +368,35 @@ xml_attr_int :: proc(doc: ^xml.Document, id: xml.Element_ID, key: string) -> int
 	}
 	n, _ := strconv.parse_int(val)
 	return n
+}
+
+@(private = "file")
+xml_attr_f32 :: proc(doc: ^xml.Document, id: xml.Element_ID, key: string) -> f32 {
+	val, found := xml.find_attribute_val_by_key(doc, id, key)
+	if !found {
+		return 0
+	}
+	n, _ := strconv.parse_f64(val)
+	return f32(n)
+}
+
+// Value of a Tiled custom `<property name=key value=...>` on an object, if present.
+@(private = "file")
+object_property :: proc(doc: ^xml.Document, obj_id: xml.Element_ID, key: string) -> (val: string, ok: bool) {
+	props_id := xml.find_child_by_ident(doc, obj_id, "properties") or_return
+	nth := 0
+	for {
+		prop_id, found := xml.find_child_by_ident(doc, props_id, "property", nth)
+		if !found {
+			break
+		}
+		nth += 1
+		name, _ := xml.find_attribute_val_by_key(doc, prop_id, "name")
+		if name == key {
+			return xml.find_attribute_val_by_key(doc, prop_id, "value")
+		}
+	}
+	return "", false
 }
 
 @(private = "file")

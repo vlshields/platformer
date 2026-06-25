@@ -2,6 +2,7 @@ package game
 
 import "core:c"
 import "core:log"
+import "core:strings"
 import rl "vendor:raylib"
 
 WINDOW_W :: 1280
@@ -17,6 +18,8 @@ Game :: struct {
 	hellbot_assets: Hellbot_Assets,
 	weelbots:       []Weelbot,
 	weelbot_assets: Weelbot_Assets,
+	insects:        []Insect,
+	insect_assets:  Insect_Assets,
 	camera:         rl.Camera2D,
 }
 
@@ -43,9 +46,38 @@ init :: proc() {
 	g.weelbot_assets = weelbot_assets_load()
 	g.weelbots = weelbots_spawn(g.tilemap.weelbot_spawns)
 
+	g.insect_assets = insect_assets_load()
+	g.insects = insects_spawn(g.tilemap.insect_spawns)
+
 	g.camera = {
 		zoom = CAMERA_ZOOM,
 	}
+}
+
+// Swap the live level for the one named by an exit's `transport_to` (e.g.
+// "level2a"). The shared enemy/player textures persist; only the per-level
+// tilemap and the enemy instances spawned from it are torn down and rebuilt, and
+// the player is reset onto the new spawn point with a clean slate.
+load_level :: proc(name: string) {
+	path := strings.concatenate({"assets/maps/", name, ".tmx"}, context.temp_allocator)
+	tm, ok := tilemap_load(path)
+	if !ok {
+		log.errorf("Failed to load level %v", path)
+		return
+	}
+
+	tilemap_destroy(&g.tilemap)
+	delete(g.hellbots)
+	delete(g.weelbots)
+	delete(g.insects)
+
+	g.tilemap = tm
+	g.player.spawn = tm.spawn
+	player_reset(&g.player)
+	g.hellbots = hellbots_spawn(tm.hellbot_spawns)
+	g.weelbots = weelbots_spawn(tm.weelbot_spawns)
+	g.insects = insects_spawn(tm.insect_spawns)
+	g.game_over = false
 }
 
 update :: proc() {
@@ -72,6 +104,7 @@ update :: proc() {
 	tilemap_draw(g.tilemap)
 	hellbots_draw(g.hellbots, g.hellbot_assets)
 	weelbots_draw(g.weelbots, g.weelbot_assets)
+	insects_draw(g.insects, g.insect_assets)
 	player_draw(g.player)
 	hellbots_draw_flames(g.hellbots) // additive glow, drawn last so it reads on top
 	rl.EndMode2D()
@@ -89,12 +122,23 @@ update :: proc() {
 // Advance one frame of simulation: player, enemies, and the combat between them.
 update_world :: proc(dt: f32) {
 	player_update(&g.player, g.tilemap, g.hellbots, g.weelbots, g.camera, dt)
+
+	// Stepping into an exit zone warps to the linked level; everything below
+	// operates on this frame's (about-to-be-discarded) world, so bail out first.
+	if target, ok := tilemap_player_exit(g.tilemap, g.player.box); ok {
+		load_level(target)
+		return
+	}
+
 	player_pos := player_center(g.player)
 	for &hb in g.hellbots {
 		hellbot_update(&hb, player_pos, g.tilemap, dt)
 	}
 	for &wb in g.weelbots {
 		weelbot_update(&wb, player_pos, g.tilemap, g.camera, dt)
+	}
+	for &it in g.insects {
+		insect_update(&it, player_pos, g.tilemap, g.camera, dt)
 	}
 
 	// Burn the player while they stand in any bot's flame cone.
@@ -107,8 +151,11 @@ update_world :: proc(dt: f32) {
 	}
 	player_apply_burn(&g.player, burning, dt)
 
-	// Resolve weelbot laser bolts against the player.
+	// Resolve weelbot laser bolts and insect venom globs against the player, then
+	// tick any lingering poison.
 	weelbots_hit_player(g.weelbots, &g.player)
+	insects_hit_player(g.insects, &g.player)
+	player_apply_venom(&g.player, dt)
 
 	if player_is_dead(g.player) {
 		g.game_over = true
@@ -120,6 +167,7 @@ restart_game :: proc() {
 	player_reset(&g.player)
 	hellbots_reset(g.hellbots, g.tilemap.hellbot_spawns)
 	weelbots_reset(g.weelbots, g.tilemap.weelbot_spawns)
+	insects_reset(g.insects, g.tilemap.insect_spawns)
 	g.game_over = false
 }
 
@@ -198,6 +246,7 @@ shutdown :: proc() {
 	player_destroy(&g.player)
 	hellbots_destroy(g.hellbots, &g.hellbot_assets)
 	weelbots_destroy(g.weelbots, &g.weelbot_assets)
+	insects_destroy(g.insects, &g.insect_assets)
 	tilemap_destroy(&g.tilemap)
 	rl.CloseWindow()
 }
