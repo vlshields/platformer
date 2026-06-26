@@ -77,6 +77,8 @@ Weelbot :: struct {
 	hp:            int,
 	flash:         f32, // 1 on taking a hit, decays to 0 (white hit-flash)
 	stun:          f32, // > 0 while flashbang-stunned: AI frozen until it counts down
+	poison_timer:  f32, // > 0 while the poison cocktail's DOT is ticking down
+	poison_tick:   f32, // counts down between poison damage ticks
 	state:         Weelbot_State,
 	anim_time:     f32,
 	aggro:         bool,

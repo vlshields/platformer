@@ -83,6 +83,7 @@ Fireball :: struct {
 	vel:       rl.Vector2,
 	anim_time: f32, // drives the looping flame animation
 	alive:     bool,
+	poison:    bool, // a venom bottle (Poison Cocktail) rather than the default fireball
 }
 
 // A spark thrown off when a laser splashes against a solid tile. `life` counts
@@ -137,7 +138,9 @@ Player :: struct {
 	fireballs:      [MAX_FIREBALLS]Fireball,
 	fireballs_left: int, // remaining special-attack charges
 	fireball_tex:   rl.Texture2D,
+	venom_tex:      rl.Texture2D, // poison-bottle special sheet (Poison Cocktail)
 	fire_particles: [MAX_FIRE_PARTICLES]Spark, // embers from fireball detonations
+	venom_particles: [MAX_VENOM_PARTICLES]Spark, // green droplets from venom-bottle shatters
 	sparks:        [MAX_SPARKS]Spark,
 	dash_timer:    f32, // > 0 while the dash burst is active
 	dash_cooldown: f32, // > 0 while the dash is locked out
@@ -198,6 +201,32 @@ FIRE_PARTICLE_DRAG :: 3.0 // velocity damping/sec, gives the burst a puffed-out 
 FIRE_PARTICLE_SIZE :: 3.6 // base ember radius (laser sparks are ~1.6), world px
 FIRE_GLOW_COLOR :: rl.Color{255, 110, 30, 130} // translucent outer flame
 FIRE_CORE_COLOR :: rl.Color{255, 225, 130, 255} // hot inner core
+
+// Poison Cocktail upgrade: the special becomes a venom bottle that flies along the
+// aim like the fireball, shatters on the first enemy or wall for POISON_IMPACT
+// damage, and -- on an enemy that survives the hit -- leaves a poison DOT that bleeds
+// POISON_DOT_TOTAL more damage over POISON_DOT_DURATION. The bottle sheet is a
+// 7-frame tumble (112x16), so it animates without rotating to its heading.
+POISON_IMPACT_DAMAGE :: 15
+POISON_DOT_TOTAL :: 11 // total DOT damage dealt over the duration
+POISON_DOT_DURATION :: 4.0 // seconds the poison lingers
+POISON_DOT_DAMAGE :: 1 // damage bitten off per tick
+POISON_DOT_INTERVAL :: POISON_DOT_DURATION / f32(POISON_DOT_TOTAL) // 11 ticks of 1
+POISON_BOMB_FRAMES :: 7 // frames in the poison-bottle sheet (112/16)
+
+// Venom shatter burst: green droplets flung from a bottle's impact, with a smaller
+// drip shed at a poisoned enemy on each DOT tick. Mirrors the fire ember burst but
+// heavier and slower, so it reads as splashing liquid rather than flying embers.
+MAX_VENOM_PARTICLES :: 96
+VENOM_BURST_COUNT :: 18 // droplets per bottle shatter
+VENOM_TICK_DRIP_COUNT :: 3 // droplets shed at a poisoned enemy each tick
+VENOM_PARTICLE_SPEED :: 150.0 // px/s, scaled by a random 0.3..1.0 per droplet
+VENOM_PARTICLE_LIFE :: 0.55 // seconds, scaled by a random 0.6..1.0 per droplet
+VENOM_PARTICLE_GRAVITY :: 260.0 // px/s^2, so droplets fall as they fade
+VENOM_PARTICLE_DRAG :: 2.5 // velocity damping/sec
+VENOM_PARTICLE_SIZE :: 3.2 // base droplet radius, world px
+VENOM_GLOW_COLOR :: rl.Color{120, 230, 60, 120} // translucent outer splash
+VENOM_CORE_COLOR :: rl.Color{200, 255, 130, 255} // bright inner droplet
 
 // Hol drops: every kill sheds HOL_PER_KILL white motes at the corpse. Each pops
 // outward, then accelerates toward the player like a magnet and banks one Hol on
@@ -264,6 +293,7 @@ player_init :: proc(p: ^Player, spawn: rl.Vector2) {
 	p.anims[.Dash] = {rl.LoadTexture("assets/sprites/player/player_dash.png"), 8, 31, false}
 	p.rifle = rl.LoadTexture("assets/sprites/player/player_rifle.png")
 	p.fireball_tex = rl.LoadTexture("assets/sprites/player/player_base_special_attack.png")
+	p.venom_tex = rl.LoadTexture("assets/sprites/player/player_poison_bomb_special.png")
 
 	// Spawn point is a Tiled "point": place the box so its feet rest there.
 	p.spawn = spawn
@@ -297,6 +327,7 @@ player_reset :: proc(p: ^Player) {
 	p.fireballs = {}
 	p.fireballs_left = FIREBALL_START_AMMO
 	p.fire_particles = {}
+	p.venom_particles = {}
 	p.sparks = {}
 	p.afterimages = {}
 	// Banked Hol persists across a reset; only the in-flight motes (which point at
@@ -406,6 +437,7 @@ player_destroy :: proc(p: ^Player) {
 	}
 	rl.UnloadTexture(p.rifle)
 	rl.UnloadTexture(p.fireball_tex)
+	rl.UnloadTexture(p.venom_tex)
 }
 
 player_update :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss, camera: rl.Camera2D, dt: f32) {
@@ -699,12 +731,16 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 		p.fire_timer = FIRE_COOLDOWN
 	}
 
-	// The special fires on press from a limited stock, in air or on ground. The
-	// Flashbang upgrade swaps the lobbed fireball for an on-the-spot flash grenade.
+	// The special fires on press from a limited stock, in air or on ground. An
+	// upgrade can swap the lobbed fireball for a different payload: the Poison
+	// Cocktail's venom bottle, or the Flashbang's on-the-spot flash grenade.
 	if input_special_pressed() && p.fireballs_left > 0 {
-		if p.upgrades[.Flashbang] {
+		switch {
+		case p.upgrades[.Poison_Cocktail]:
+			player_fire_venom_bottle(p)
+		case p.upgrades[.Flashbang]:
 			player_throw_flashbang(p, hellbots, weelbots, insects, camera)
-		} else {
+		case:
 			player_fire_fireball(p)
 		}
 		p.fireballs_left -= 1
@@ -715,6 +751,7 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 
 	player_update_bullets(p, tm, hellbots, weelbots, insects, boss, dt)
 	player_update_fireballs(p, tm, hellbots, weelbots, insects, boss, dt)
+	player_tick_enemy_poison(p, hellbots, weelbots, insects, boss, dt)
 	player_update_hol_orbs(p, dt)
 }
 
@@ -728,6 +765,23 @@ player_fire_fireball :: proc(p: ^Player) {
 	for &f in p.fireballs {
 		if !f.alive {
 			f = {pos = muzzle, vel = dir * FIREBALL_SPEED, alive = true}
+			return
+		}
+	}
+}
+
+// Lob a venom bottle from the muzzle along the aim, reusing the special pool with
+// the `poison` flag set so it shatters (rather than bursts into flame) and salts a
+// surviving target with a poison DOT. (Same flight as the fireball; only the
+// payload differs -- see player_update_fireballs and draw_venom_bottle.)
+@(private = "file")
+player_fire_venom_bottle :: proc(p: ^Player) {
+	rad := math.to_radians(p.aim_angle)
+	dir := rl.Vector2{math.cos(rad), math.sin(rad)}
+	muzzle := player_rifle_pivot(p^) + dir * RIFLE_BARREL_LEN
+	for &f in p.fireballs {
+		if !f.alive {
+			f = {pos = muzzle, vel = dir * FIREBALL_SPEED, alive = true, poison = true}
 			return
 		}
 	}
@@ -776,12 +830,14 @@ player_update_fireballs :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, we
 		f.pos += f.vel * dt
 		box := rl.Rectangle{f.pos.x - FIREBALL_HALF, f.pos.y - FIREBALL_HALF, FIREBALL_SIZE, FIREBALL_SIZE}
 
-		// Cancel enemy fire caught in the fireball's footprint; the fireball lives on.
+		// Cancel enemy fire caught in the special's footprint; it lives on.
 		fireball_cancel_projectiles(box, weelbots, insects, boss)
 
-		// Detonate on the first enemy hit, throwing the ember burst at the impact.
-		if fireball_hits_enemy(p, box, hellbots, weelbots, insects, boss) {
-			spawn_fire_burst(p, f.pos)
+		// Detonate on the first enemy hit, throwing the burst at the impact. A venom
+		// bottle hits softer but leaves a poison DOT on a target that survives.
+		damage := f.poison ? POISON_IMPACT_DAMAGE : FIREBALL_DAMAGE
+		if fireball_hits_enemy(p, box, f.poison, damage, hellbots, weelbots, insects, boss) {
+			fireball_burst(p, f)
 			f.alive = false
 			continue
 		}
@@ -789,7 +845,7 @@ player_update_fireballs :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, we
 		tx := tile_floor(f.pos.x, f32(tm.tile_w))
 		ty := tile_floor(f.pos.y, f32(tm.tile_h))
 		if tilemap_is_solid(tm, tx, ty) {
-			spawn_fire_burst(p, f.pos)
+			fireball_burst(p, f)
 			f.alive = false
 		} else if f.pos.x < -FIREBALL_SIZE ||
 		   f.pos.y < -FIREBALL_SIZE ||
@@ -799,6 +855,18 @@ player_update_fireballs :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, we
 		}
 	}
 	player_update_fire_particles(p, dt)
+	player_update_venom_particles(p, dt)
+}
+
+// Burst a special at its position: fiery embers for a fireball, a green liquid
+// splash for a venom bottle.
+@(private = "file")
+fireball_burst :: proc(p: ^Player, f: Fireball) {
+	if f.poison {
+		spawn_venom_burst(p, f.pos, VENOM_BURST_COUNT)
+	} else {
+		spawn_fire_burst(p, f.pos)
+	}
 }
 
 // Throw a ring of fiery embers out from a detonation point, each at a random
@@ -836,6 +904,120 @@ player_update_fire_particles :: proc(p: ^Player, dt: f32) {
 		s.vel *= 1 - min(FIRE_PARTICLE_DRAG * dt, 1)
 		s.vel.y += FIRE_PARTICLE_GRAVITY * dt
 		s.pos += s.vel * dt
+	}
+}
+
+// Fling `count` green droplets out from a venom shatter, each at a random angle,
+// speed, and lifetime so the splash looks chaotic rather than uniform.
+@(private = "file")
+spawn_venom_burst :: proc(p: ^Player, at: rl.Vector2, count: int) {
+	spawned := 0
+	for &s in p.venom_particles {
+		if s.life > 0 {
+			continue
+		}
+		ang := math.to_radians(f32(rl.GetRandomValue(0, 359)))
+		spd := VENOM_PARTICLE_SPEED * f32(rl.GetRandomValue(30, 100)) / 100
+		s = {
+			pos  = at,
+			vel  = {math.cos(ang), math.sin(ang)} * spd,
+			life = VENOM_PARTICLE_LIFE * f32(rl.GetRandomValue(60, 100)) / 100,
+		}
+		spawned += 1
+		if spawned >= count {
+			break
+		}
+	}
+}
+
+// Age every live venom droplet: drag bleeds its speed, gravity pulls it down, and
+// its life counts toward zero (which retires it and drives its fade/shrink in draw).
+@(private = "file")
+player_update_venom_particles :: proc(p: ^Player, dt: f32) {
+	for &s in p.venom_particles {
+		if s.life <= 0 {
+			continue
+		}
+		s.life -= dt
+		s.vel *= 1 - min(VENOM_PARTICLE_DRAG * dt, 1)
+		s.vel.y += VENOM_PARTICLE_GRAVITY * dt
+		s.pos += s.vel * dt
+	}
+}
+
+// Tick the poison DOT on every enemy salted by a venom bottle: bleed a bite of
+// damage at a steady interval (shedding a few drip particles each tick), award Hol
+// if a tick lands the kill, and stop once the duration runs out or the enemy dies.
+@(private = "file")
+player_tick_enemy_poison :: proc(p: ^Player, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss, dt: f32) {
+	for &hb in hellbots {
+		if hb.poison_timer <= 0 {
+			continue
+		}
+		if !hb.active || hb.state == .Dead {
+			hb.poison_timer = 0
+			continue
+		}
+		hb.poison_timer = max(0, hb.poison_timer - dt)
+		hb.poison_tick -= dt
+		if hb.poison_tick <= 0 {
+			hb.poison_tick += POISON_DOT_INTERVAL
+			if hellbot_damage(&hb, POISON_DOT_DAMAGE) {
+				spawn_hol_orbs(p, hellbot_center(hb))
+			}
+			spawn_venom_burst(p, hellbot_center(hb), VENOM_TICK_DRIP_COUNT)
+		}
+	}
+	for &wb in weelbots {
+		if wb.poison_timer <= 0 {
+			continue
+		}
+		if !wb.active || wb.state == .Dead {
+			wb.poison_timer = 0
+			continue
+		}
+		wb.poison_timer = max(0, wb.poison_timer - dt)
+		wb.poison_tick -= dt
+		if wb.poison_tick <= 0 {
+			wb.poison_tick += POISON_DOT_INTERVAL
+			if weelbot_damage(&wb, POISON_DOT_DAMAGE) {
+				spawn_hol_orbs(p, weelbot_center(wb))
+			}
+			spawn_venom_burst(p, weelbot_center(wb), VENOM_TICK_DRIP_COUNT)
+		}
+	}
+	for &it in insects {
+		if it.poison_timer <= 0 {
+			continue
+		}
+		if !it.active {
+			it.poison_timer = 0
+			continue
+		}
+		it.poison_timer = max(0, it.poison_timer - dt)
+		it.poison_tick -= dt
+		if it.poison_tick <= 0 {
+			it.poison_tick += POISON_DOT_INTERVAL
+			if insect_damage(&it, POISON_DOT_DAMAGE) {
+				spawn_hol_orbs(p, insect_center(it))
+			}
+			spawn_venom_burst(p, insect_center(it), VENOM_TICK_DRIP_COUNT)
+		}
+	}
+	if boss.poison_timer > 0 {
+		if !boss_is_engaged(boss) || !boss.active {
+			boss.poison_timer = 0
+		} else {
+			boss.poison_timer = max(0, boss.poison_timer - dt)
+			boss.poison_tick -= dt
+			if boss.poison_tick <= 0 {
+				boss.poison_tick += POISON_DOT_INTERVAL
+				if boss_damage(boss, POISON_DOT_DAMAGE) {
+					spawn_boss_bounty(p, boss_center(boss^))
+				}
+				spawn_venom_burst(p, boss_center(boss^), VENOM_TICK_DRIP_COUNT)
+			}
+		}
 	}
 }
 
@@ -926,17 +1108,21 @@ fireball_cancel_projectiles :: proc(box: rl.Rectangle, weelbots: []Weelbot, inse
 	}
 }
 
-// Damage the first live enemy the fireball overlaps, returning whether it hit
-// (so the caller can burst the fireball). Mirrors the bullet/enemy collision order.
+// Damage the first live enemy the special overlaps, returning whether it hit (so
+// the caller can burst it). Mirrors the bullet/enemy collision order. A venom bottle
+// (`poison`) salts a target that survives the impact with the poison DOT.
 @(private = "file")
-fireball_hits_enemy :: proc(p: ^Player, box: rl.Rectangle, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss) -> bool {
+fireball_hits_enemy :: proc(p: ^Player, box: rl.Rectangle, poison: bool, damage: int, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss) -> bool {
 	for &hb in hellbots {
 		if !hb.active || hb.state == .Dead {
 			continue
 		}
 		if rl.CheckCollisionRecs(box, hb.box) {
-			if hellbot_damage(&hb, FIREBALL_DAMAGE) {
+			if hellbot_damage(&hb, damage) {
 				spawn_hol_orbs(p, hellbot_center(hb))
+			} else if poison {
+				hb.poison_timer = POISON_DOT_DURATION
+				hb.poison_tick = POISON_DOT_INTERVAL
 			}
 			return true
 		}
@@ -946,8 +1132,11 @@ fireball_hits_enemy :: proc(p: ^Player, box: rl.Rectangle, hellbots: []Hellbot, 
 			continue
 		}
 		if rl.CheckCollisionRecs(box, wb.box) {
-			if weelbot_damage(&wb, FIREBALL_DAMAGE) {
+			if weelbot_damage(&wb, damage) {
 				spawn_hol_orbs(p, weelbot_center(wb))
+			} else if poison {
+				wb.poison_timer = POISON_DOT_DURATION
+				wb.poison_tick = POISON_DOT_INTERVAL
 			}
 			return true
 		}
@@ -957,15 +1146,21 @@ fireball_hits_enemy :: proc(p: ^Player, box: rl.Rectangle, hellbots: []Hellbot, 
 			continue
 		}
 		if rl.CheckCollisionRecs(box, it.box) {
-			if insect_damage(&it, FIREBALL_DAMAGE) {
+			if insect_damage(&it, damage) {
 				spawn_hol_orbs(p, insect_center(it))
+			} else if poison {
+				it.poison_timer = POISON_DOT_DURATION
+				it.poison_tick = POISON_DOT_INTERVAL
 			}
 			return true
 		}
 	}
 	if boss_is_engaged(boss) && boss.active && rl.CheckCollisionRecs(box, boss.box) {
-		if boss_damage(boss, FIREBALL_DAMAGE) {
+		if boss_damage(boss, damage) {
 			spawn_boss_bounty(p, boss_center(boss^))
+		} else if poison {
+			boss.poison_timer = POISON_DOT_DURATION
+			boss.poison_tick = POISON_DOT_INTERVAL
 		}
 		return true
 	}
@@ -1232,7 +1427,11 @@ player_draw :: proc(p: Player) {
 
 	for f in p.fireballs {
 		if f.alive {
-			draw_fireball(f, p.fireball_tex)
+			if f.poison {
+				draw_venom_bottle(f, p.venom_tex)
+			} else {
+				draw_fireball(f, p.fireball_tex)
+			}
 		}
 	}
 
@@ -1248,6 +1447,22 @@ player_draw :: proc(p: Player) {
 		glow.a = u8(f32(FIRE_GLOW_COLOR.a) * t)
 		rl.DrawCircleV(s.pos, r * 1.8, glow)
 		core := FIRE_CORE_COLOR
+		core.a = u8(255 * t)
+		rl.DrawCircleV(s.pos, r, core)
+	}
+
+	// Venom shatter droplets: a soft green splash over a brighter bead, both fading
+	// and shrinking as the droplet falls away.
+	for s in p.venom_particles {
+		if s.life <= 0 {
+			continue
+		}
+		t := clamp(s.life / VENOM_PARTICLE_LIFE, 0, 1)
+		r := VENOM_PARTICLE_SIZE * (0.4 + 0.6 * t)
+		glow := VENOM_GLOW_COLOR
+		glow.a = u8(f32(VENOM_GLOW_COLOR.a) * t)
+		rl.DrawCircleV(s.pos, r * 1.8, glow)
+		core := VENOM_CORE_COLOR
 		core.a = u8(255 * t)
 		rl.DrawCircleV(s.pos, r, core)
 	}
@@ -1338,6 +1553,17 @@ draw_fireball :: proc(f: Fireball, tex: rl.Texture2D) {
 	dst := rl.Rectangle{f.pos.x, f.pos.y, FIREBALL_SIZE, FIREBALL_SIZE}
 	angle := math.to_degrees(math.atan2(f.vel.y, f.vel.x))
 	rl.DrawTexturePro(tex, src, dst, {FIREBALL_HALF, FIREBALL_HALF}, angle, rl.WHITE)
+}
+
+// A venom bottle: the 16x16 poison-bottle sheet animated through its frames as it
+// tumbles. Unlike the fireball it isn't rotated to its heading -- the sheet already
+// reads as a spinning bottle -- so it's drawn upright and centered on the projectile.
+@(private = "file")
+draw_venom_bottle :: proc(f: Fireball, tex: rl.Texture2D) {
+	frame := int(f.anim_time * FIREBALL_FPS) % POISON_BOMB_FRAMES
+	src := rl.Rectangle{f32(frame) * FIREBALL_SIZE, 0, FIREBALL_SIZE, FIREBALL_SIZE}
+	dst := rl.Rectangle{f.pos.x - FIREBALL_HALF, f.pos.y - FIREBALL_HALF, FIREBALL_SIZE, FIREBALL_SIZE}
+	rl.DrawTexturePro(tex, src, dst, {0, 0}, 0, rl.WHITE)
 }
 
 player_center :: proc(p: Player) -> rl.Vector2 {

@@ -41,7 +41,7 @@ BOSS_ARENA_MAX_X :: 1080.0
 
 // Attack scheduling. The hover gap between attacks is the breather the player
 // gets to reposition and return fire.
-BOSS_ATTACK_GAP :: 1.3
+BOSS_ATTACK_GAP :: 1.6
 
 // Bullet hell: rings of venom globs fired on an interval, each ring rotated a
 // touch so the spray winds into a spiral. The pool is sized for the whole burst.
@@ -50,7 +50,7 @@ BOSS_HELL_DURATION :: 2.4
 BOSS_HELL_RING :: 16 // globs per ring
 BOSS_HELL_INTERVAL :: 0.20 // seconds between rings
 BOSS_HELL_SPIN :: 0.32 // radians the ring rotates each wave (the spiral)
-BOSS_VENOM_SPEED :: 150.0
+BOSS_VENOM_SPEED :: 90.0
 
 // Charged beam: a stationary wind-up (the punish window) then a venom lance fired
 // along the direction locked at the end of the charge.
@@ -99,6 +99,8 @@ Boss :: struct {
 	bob_phase:       f32,
 	state:           Boss_State,
 	state_time:      f32, // time spent in the current state
+	poison_timer:    f32, // > 0 while the poison cocktail's DOT is ticking down
+	poison_tick:     f32, // counts down between poison damage ticks
 	next_attack:     int, // rotates through the phase's attack list
 	summon_pending:  bool, // raised on entering Summon; the game spawns the brood and clears it
 	// Bullet hell.

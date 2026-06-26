@@ -86,6 +86,8 @@ Insect :: struct {
 	hp:            int,
 	flash:         f32, // 1 on taking a hit, decays to 0 (white hit-flash)
 	stun:          f32, // > 0 while flashbang-stunned: hover/attack AI frozen
+	poison_timer:  f32, // > 0 while the poison cocktail's DOT is ticking down
+	poison_tick:   f32, // counts down between poison damage ticks
 	anim_time:     f32,
 	bob_phase:     f32, // advances each frame to drive the hover bob
 	hover_offset:  rl.Vector2, // per-insect scatter so a swarm fans out instead of stacking

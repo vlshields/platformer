@@ -15,6 +15,7 @@ Upgrade :: enum {
 	Daring_Dash,
 	Vitality,
 	Flashbang,
+	Poison_Cocktail,
 }
 
 // Display copy for one upgrade. `desc` is drawn with raylib's multiline DrawText,
@@ -37,6 +38,10 @@ upgrade_info := [Upgrade]Upgrade_Info {
 		name = "FLASHBANG",
 		desc = "Your special becomes\na flash grenade that\nstuns every enemy\nin sight for 5s.",
 	},
+	.Poison_Cocktail =  {
+		name = "POISON COCKTAIL",
+		desc = "Your special becomes\na venom bottle that\nshatters on impact:\n15 damage, plus 11\nmore poison damage\nover 4 seconds.",
+	},
 }
 
 // Total Hol earned at which the first (and, for now, only) upgrade is offered.
@@ -50,20 +55,31 @@ UPGRADE_CARD_H :: 300
 UPGRADE_CARD_GAP :: 28
 
 // Open the upgrade choice screen with up to three upgrades the player doesn't yet
-// own. Freezes the world (see update()) until a pick is made. With nothing left to
-// offer, the prompt is simply dismissed without a screen.
+// own. The unowned pool is shuffled and the first few taken, so once the pool grows
+// past three the offer is a random draw rather than always the same lowest variants.
+// Freezes the world (see update()) until a pick is made. With nothing left to offer,
+// the prompt is simply dismissed without a screen.
 upgrade_choice_open :: proc() {
 	g.upgrade_available = false
 
-	n := 0
+	pool: [len(Upgrade)]Upgrade
+	pool_n := 0
 	for u in Upgrade {
-		if n >= MAX_UPGRADE_CHOICES {
-			break
-		}
 		if !g.player.upgrades[u] {
-			g.upgrade_choices[n] = u
-			n += 1
+			pool[pool_n] = u
+			pool_n += 1
 		}
+	}
+
+	// Fisher-Yates shuffle so any unowned upgrade has an equal shot at the slots.
+	for i := pool_n - 1; i > 0; i -= 1 {
+		j := int(rl.GetRandomValue(0, i32(i)))
+		pool[i], pool[j] = pool[j], pool[i]
+	}
+
+	n := min(pool_n, MAX_UPGRADE_CHOICES)
+	for i in 0 ..< n {
+		g.upgrade_choices[i] = pool[i]
 	}
 	g.upgrade_n = n
 	g.upgrade_sel = 0
