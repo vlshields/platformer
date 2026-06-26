@@ -22,6 +22,9 @@ Game :: struct {
 	insects:          []Insect,
 	insect_assets:    Insect_Assets,
 	camera:           rl.Camera2D,
+	boss_fight_active: bool, // set when the player trips the arena trigger; seals the room
+	boss:             Boss,
+	boss_assets:      Boss_Assets,
 	// Upgrade choice screen: once total Hol crosses the milestone an "Upgrade
 	// Available" prompt flashes in the HUD; pressing the prompt button freezes the
 	// world while the player picks one of `upgrade_n` offered upgrades.
@@ -62,6 +65,8 @@ init :: proc() {
 	g.insect_assets = insect_assets_load()
 	g.insects = insects_spawn(g.tilemap.insect_spawns)
 
+	g.boss_assets = boss_assets_load()
+
 	// Glyphs for the "Upgrade Available" HUD prompt, one per input device.
 	g.upgrade_prompt_pad = rl.LoadTexture(
 		"assets/sprites/input_prompts/Gamepad/xbox_button_back_icon_outline.png",
@@ -97,6 +102,32 @@ load_level :: proc(name: string) {
 	g.weelbots = weelbots_spawn(tm.weelbot_spawns)
 	g.insects = insects_spawn(tm.insect_spawns)
 	g.game_over = false
+	g.boss_fight_active = false // fresh tilemap restores the gate; the room re-arms
+	boss_deactivate(&g.boss)
+}
+
+// Begin the bossroom1 fight: drop the stepping-stone gate behind the player so they
+// can't retreat off the arena tower, and wake Levera at her spawn.
+start_boss_fight :: proc() {
+	g.boss_fight_active = true
+	tilemap_set_layer_hidden(&g.tilemap, "boss_gate", true)
+	if g.tilemap.has_boss {
+		boss_spawn(&g.boss, g.tilemap.boss_spawn)
+	}
+}
+
+// Spawn Levera's brood at the start of phase 2: one flybot above each arena
+// platform. Replaces the (empty) insect set the boss room loads with.
+boss_summon_flybots :: proc() {
+	spawns := make([]rl.Vector2, BOSS_SUMMON_COUNT, context.temp_allocator)
+	// Centered over the seven right-hand platforms, dropped in from above so they
+	// fan down into the fight.
+	cols := [BOSS_SUMMON_COUNT]f32{43.5, 47.5, 51.5, 56.5, 60.5, 63.5, 68.5}
+	for c, i in cols {
+		spawns[i] = {c * f32(g.tilemap.tile_w), 13 * f32(g.tilemap.tile_h)}
+	}
+	delete(g.insects)
+	g.insects = insects_spawn(spawns)
 }
 
 update :: proc() {
@@ -131,11 +162,18 @@ update :: proc() {
 	rl.BeginDrawing()
 	rl.ClearBackground({40, 50, 70, 255})
 
+	// Parallax backdrop sits behind the world, drawn in screen space before the
+	// camera transform (a no-op for maps without a sheet).
+	parallax_draw(g.tilemap, g.camera)
+
 	rl.BeginMode2D(g.camera)
 	tilemap_draw(g.tilemap)
 	hellbots_draw(g.hellbots, g.hellbot_assets)
 	weelbots_draw(g.weelbots, g.weelbot_assets)
 	insects_draw(g.insects, g.insect_assets)
+	if boss_is_engaged(&g.boss) {
+		boss_draw(g.boss, g.boss_assets)
+	}
 	player_draw(g.player)
 	hellbots_draw_flames(g.hellbots) // additive glow, drawn last so it reads on top
 	rl.EndMode2D()
@@ -145,6 +183,9 @@ update :: proc() {
 	draw_flashbang_overlay()
 
 	draw_hud()
+	if boss_is_engaged(&g.boss) {
+		draw_boss_hud()
+	}
 	if g.upgrade_available && !g.choosing_upgrade && !g.game_over {
 		draw_upgrade_prompt()
 	}
@@ -163,13 +204,21 @@ update :: proc() {
 
 // Advance one frame of simulation: player, enemies, and the combat between them.
 update_world :: proc(dt: f32) {
-	player_update(&g.player, g.tilemap, g.hellbots, g.weelbots, g.insects, g.camera, dt)
+	player_update(&g.player, g.tilemap, g.hellbots, g.weelbots, g.insects, &g.boss, g.camera, dt)
 
 	// Stepping into an exit zone warps to the linked level; everything below
 	// operates on this frame's (about-to-be-discarded) world, so bail out first.
 	if target, ok := tilemap_player_exit(g.tilemap, g.player.box); ok {
 		load_level(target)
 		return
+	}
+
+	// Stepping into the arena trigger seals the room: the gate drops and the fight
+	// begins. Gated on boss_fight_active so the event only fires once.
+	if !g.boss_fight_active {
+		if event, ok := tilemap_player_trigger(g.tilemap, g.player.box); ok && event == "boss_fight" {
+			start_boss_fight()
+		}
 	}
 
 	player_pos := player_center(g.player)
@@ -181,6 +230,16 @@ update_world :: proc(dt: f32) {
 	}
 	for &it in g.insects {
 		insect_update(&it, player_pos, g.tilemap, g.camera, dt)
+	}
+
+	// Levera runs her attack cycle and phases. Crossing into phase 2 raises a summon
+	// flag the moment the brood should appear.
+	if boss_is_engaged(&g.boss) {
+		boss_update(&g.boss, &g.player, g.tilemap, dt)
+		if g.boss.summon_pending {
+			boss_summon_flybots()
+			g.boss.summon_pending = false
+		}
 	}
 
 	// Burn the player while they stand in any bot's flame cone.
@@ -197,8 +256,11 @@ update_world :: proc(dt: f32) {
 	// tick any lingering poison.
 	weelbots_hit_player(g.weelbots, &g.player)
 	insects_hit_player(g.insects, &g.player)
+	if boss_is_engaged(&g.boss) {
+		boss_hit_player(&g.boss, &g.player, dt)
+	}
 	// Bolts/globs a Daring Dash bounced back this frame now bite the pack.
-	player_reflected_hits_enemies(&g.player, g.hellbots, g.weelbots, g.insects)
+	player_reflected_hits_enemies(&g.player, g.hellbots, g.weelbots, g.insects, &g.boss)
 	player_apply_venom(&g.player, dt)
 
 	if player_is_dead(g.player) {
@@ -211,8 +273,16 @@ restart_game :: proc() {
 	player_reset(&g.player)
 	hellbots_reset(g.hellbots, g.tilemap.hellbot_spawns)
 	weelbots_reset(g.weelbots, g.tilemap.weelbot_spawns)
-	insects_reset(g.insects, g.tilemap.insect_spawns)
+	// Rebuild the insect set from the map's spawns so any flybots Levera summoned are
+	// cleared (the boss room has no insect spawns of its own).
+	delete(g.insects)
+	g.insects = insects_spawn(g.tilemap.insect_spawns)
 	g.game_over = false
+	// Restore the arena gate, re-arm the trigger, and retire the boss (all no-ops
+	// outside the boss room).
+	g.boss_fight_active = false
+	tilemap_set_layer_hidden(&g.tilemap, "boss_gate", false)
+	boss_deactivate(&g.boss)
 }
 
 // Player health and aura bars, pinned to the top-left under the FPS counter.
@@ -265,6 +335,32 @@ draw_hud :: proc() {
 			uy += 12
 		}
 	}
+}
+
+// Levera's name and HP bar, centered along the top of the screen for the duration
+// of the fight. The bar tracks her health (and visibly refills during the phase-1
+// to phase-2 transition); the fill warms from green toward red in phase 2 to mark
+// the escalation.
+draw_boss_hud :: proc() {
+	sw := rl.GetScreenWidth()
+	bw: i32 = 460 // bar width
+	bh: i32 = 16
+	x := sw / 2 - bw / 2
+	y: i32 = 40
+
+	// Name, centered above the bar.
+	name: cstring = BOSS_NAME
+	nsize: i32 = 22
+	nw := rl.MeasureText(name, nsize)
+	rl.DrawText(name, sw / 2 - nw / 2, y - nsize - 4, nsize, {235, 225, 245, 255})
+
+	// Bar frame and fill.
+	frac := clamp(f32(g.boss.hp) / BOSS_MAX_HP, 0, 1)
+	rl.DrawRectangle(x - 3, y - 3, bw + 6, bh + 6, {0, 0, 0, 180})
+	rl.DrawRectangle(x, y, bw, bh, {40, 30, 45, 255})
+	fill := g.boss.phase >= 2 ? rl.Color{210, 70, 90, 255} : rl.Color{150, 200, 70, 255}
+	rl.DrawRectangle(x, y, i32(f32(bw) * frac), bh, fill)
+	rl.DrawRectangleLines(x, y, bw, bh, {0, 0, 0, 200})
 }
 
 // Flashing "[btn] Upgrade Available" notice pinned to the HUD's top-right while an
@@ -400,6 +496,7 @@ shutdown :: proc() {
 	hellbots_destroy(g.hellbots, &g.hellbot_assets)
 	weelbots_destroy(g.weelbots, &g.weelbot_assets)
 	insects_destroy(g.insects, &g.insect_assets)
+	boss_assets_destroy(&g.boss_assets)
 	rl.UnloadTexture(g.upgrade_prompt_pad)
 	rl.UnloadTexture(g.upgrade_prompt_kb)
 	tilemap_destroy(&g.tilemap)

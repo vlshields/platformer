@@ -14,8 +14,10 @@ import rl "vendor:raylib"
 TILE_FLIP_MASK :: 0x1fff_ffff // strip the 3 flip flags Tiled stores in the high bits
 
 Tile_Layer :: struct {
-	name: string,
-	gids: []u32, // width*height, row-major, 0 == empty
+	name:   string,
+	gids:   []u32, // width*height, row-major, 0 == empty
+	solid:  bool, // contributes to the collision grid
+	hidden: bool, // skipped when drawing and excluded from collision (e.g. a dropped boss gate)
 }
 
 // A rectangular trigger that warps the player to another level when they step
@@ -24,6 +26,15 @@ Tile_Layer :: struct {
 Exit_Zone :: struct {
 	rect:   rl.Rectangle, // trigger bounds, in world pixels
 	target: string, // destination level name, owned/cloned
+}
+
+// A rectangular trigger that fires a named game event when the player steps into
+// it (e.g. "boss_fight" to seal the arena). `event` is the bare Tiled
+// `trigger_event` property; the game decides what each event does and gates it so
+// it only fires once.
+Trigger_Zone :: struct {
+	rect:  rl.Rectangle, // trigger bounds, in world pixels
+	event: string, // event name, owned/cloned
 }
 
 Tilemap :: struct {
@@ -39,6 +50,15 @@ Tilemap :: struct {
 	weelbot_spawns:        []rl.Vector2, // weelbot spawn points, in pixels
 	insect_spawns:         []rl.Vector2, // insect spawn points, in pixels
 	exits:                 []Exit_Zone, // level-transition trigger zones
+	triggers:              []Trigger_Zone, // named-event trigger zones (e.g. boss fight)
+	boss_spawn:            rl.Vector2, // boss spawn point, in pixels
+	has_boss:              bool, // whether this map carries a boss
+	// Optional parallax backdrop: a vertical sheet of stacked full-screen layers,
+	// back-to-front, scrolled behind the world (see parallax_draw).
+	parallax:              rl.Texture2D,
+	has_parallax:          bool,
+	parallax_layers:       int, // number of stacked layers in the sheet
+	parallax_layer_h:      int, // height of one layer in the sheet, px
 }
 
 tilemap_load :: proc(tmx_path: string, allocator := context.allocator) -> (tm: Tilemap, ok: bool) {
@@ -68,6 +88,10 @@ tilemap_load :: proc(tmx_path: string, allocator := context.allocator) -> (tm: T
 		return
 	}
 
+	// Optional: a parallax backdrop sheet that lives beside the tiles, keyed off the
+	// map name. Silently skipped for maps that don't ship one.
+	parallax_load(&tm, tmx_path)
+
 	// Tile layers.
 	layers := make([dynamic]Tile_Layer)
 	tile_count := tm.width * tm.height
@@ -84,25 +108,20 @@ tilemap_load :: proc(tmx_path: string, allocator := context.allocator) -> (tm: T
 		csv := xml_text(doc, data_id)
 		gids := parse_csv_gids(csv, tile_count)
 
-		append(&layers, Tile_Layer{name = strings.clone(name), gids = gids})
-
 		// A layer flagged with the `solid` custom property feeds the collision grid.
-		if layer_has_solid_property(doc, layer_id) {
-			if tm.solid == nil {
-				tm.solid = make([]bool, tile_count)
-			}
-			for g, i in gids {
-				if g != 0 {
-					tm.solid[i] = true
-				}
-			}
-		}
+		append(
+			&layers,
+			Tile_Layer {
+				name = strings.clone(name),
+				gids = gids,
+				solid = layer_has_solid_property(doc, layer_id),
+			},
+		)
 	}
 	tm.layers = layers[:]
 
-	if tm.solid == nil {
-		tm.solid = make([]bool, tile_count)
-	}
+	tm.solid = make([]bool, tile_count)
+	tilemap_recompute_solid(&tm)
 
 	parse_objects(doc, map_id, &tm)
 
@@ -120,6 +139,7 @@ parse_objects :: proc(doc: ^xml.Document, map_id: xml.Element_ID, tm: ^Tilemap) 
 	weelbots := make([dynamic]rl.Vector2)
 	insects := make([dynamic]rl.Vector2)
 	exits := make([dynamic]Exit_Zone)
+	triggers := make([dynamic]Trigger_Zone)
 
 	group_nth := 0
 	for {
@@ -155,6 +175,26 @@ parse_objects :: proc(doc: ^xml.Document, map_id: xml.Element_ID, tm: ^Tilemap) 
 				continue
 			}
 
+			if type == "trigger" {
+				event, has_event := object_property(doc, obj_id, "trigger_event")
+				if has_event {
+					rect := rl.Rectangle {
+						x,
+						y,
+						xml_attr_f32(doc, obj_id, "width"),
+						xml_attr_f32(doc, obj_id, "height"),
+					}
+					append(&triggers, Trigger_Zone{rect = rect, event = strings.clone(event)})
+				}
+				continue
+			}
+
+			if type == "Boss" {
+				tm.boss_spawn = rl.Vector2{x, y}
+				tm.has_boss = true
+				continue
+			}
+
 			pos := rl.Vector2{x, y}
 			switch name {
 			case "Player":
@@ -173,6 +213,7 @@ parse_objects :: proc(doc: ^xml.Document, map_id: xml.Element_ID, tm: ^Tilemap) 
 	tm.weelbot_spawns = weelbots[:]
 	tm.insect_spawns = insects[:]
 	tm.exits = exits[:]
+	tm.triggers = triggers[:]
 }
 
 // First exit zone the player's box overlaps, if any. Drives level transitions.
@@ -185,8 +226,56 @@ tilemap_player_exit :: proc(tm: Tilemap, player_box: rl.Rectangle) -> (target: s
 	return "", false
 }
 
+// First trigger zone the player's box overlaps, if any. The game gates each event
+// so it only fires once.
+tilemap_player_trigger :: proc(tm: Tilemap, player_box: rl.Rectangle) -> (event: string, ok: bool) {
+	for t in tm.triggers {
+		if rl.CheckCollisionRecs(player_box, t.rect) {
+			return t.event, true
+		}
+	}
+	return "", false
+}
+
+// Rebuild the collision grid from every solid, non-hidden layer. Run at load and
+// whenever a layer's hidden state changes (e.g. a boss gate is dropped).
+tilemap_recompute_solid :: proc(tm: ^Tilemap) {
+	for i in 0 ..< len(tm.solid) {
+		tm.solid[i] = false
+	}
+	for layer in tm.layers {
+		if !layer.solid || layer.hidden {
+			continue
+		}
+		for g, i in layer.gids {
+			if g != 0 {
+				tm.solid[i] = true
+			}
+		}
+	}
+}
+
+// Show or hide a tile layer by name: hidden layers stop drawing and drop out of
+// collision. Used to drop (and restore) the boss gate around a fight. Returns
+// whether a layer was matched.
+tilemap_set_layer_hidden :: proc(tm: ^Tilemap, name: string, hidden: bool) -> bool {
+	for &layer in tm.layers {
+		if layer.name == name {
+			if layer.hidden != hidden {
+				layer.hidden = hidden
+				tilemap_recompute_solid(tm)
+			}
+			return true
+		}
+	}
+	return false
+}
+
 tilemap_destroy :: proc(tm: ^Tilemap) {
 	rl.UnloadTexture(tm.tileset_texture)
+	if tm.has_parallax {
+		rl.UnloadTexture(tm.parallax)
+	}
 	for layer in tm.layers {
 		delete(layer.gids)
 		delete(layer.name)
@@ -200,6 +289,10 @@ tilemap_destroy :: proc(tm: ^Tilemap) {
 		delete(exit.target)
 	}
 	delete(tm.exits)
+	for t in tm.triggers {
+		delete(t.event)
+	}
+	delete(tm.triggers)
 }
 
 tilemap_pixel_width :: proc(tm: Tilemap) -> f32 {
@@ -281,6 +374,9 @@ tile_coord :: proc(v, size: f32) -> int {
 
 tilemap_draw :: proc(tm: Tilemap) {
 	for layer in tm.layers {
+		if layer.hidden {
+			continue
+		}
 		for ty in 0 ..< tm.height {
 			for tx in 0 ..< tm.width {
 				gid := layer.gids[ty * tm.width + tx] & TILE_FLIP_MASK
@@ -298,7 +394,82 @@ tilemap_draw :: proc(tm: Tilemap) {
 	}
 }
 
+// Parallax scroll factors: the backmost layer barely drifts, the frontmost tracks
+// the camera most closely. Per-layer factors are interpolated between these across
+// however many layers the sheet has, so it adapts to any layer count.
+PARALLAX_MIN_FACTOR :: 0.08 // backmost layer: screen px shifted per world px of camera pan
+PARALLAX_MAX_FACTOR :: 0.7 // frontmost layer
+
+// Draw the map's parallax backdrop in screen space, behind the world. Each stacked
+// layer is scaled to fill the screen height and scrolled horizontally by the camera
+// position times its depth factor, wrapped so it tiles seamlessly. Vertical is
+// locked to the screen (distant scenery), so jumps don't slide the backdrop. A
+// no-op for maps without a sheet. Must be called outside BeginMode2D.
+parallax_draw :: proc(tm: Tilemap, cam: rl.Camera2D) {
+	if !tm.has_parallax || tm.parallax_layers <= 0 {
+		return
+	}
+	sw := f32(rl.GetScreenWidth())
+	sh := f32(rl.GetScreenHeight())
+	layer_h := f32(tm.parallax_layer_h)
+	layer_w := f32(tm.parallax.width)
+	scale := sh / layer_h // fill the screen vertically
+	dst_w := layer_w * scale
+
+	for i in 0 ..< tm.parallax_layers {
+		factor: f32 = PARALLAX_MIN_FACTOR
+		if tm.parallax_layers > 1 {
+			t := f32(i) / f32(tm.parallax_layers - 1)
+			factor = PARALLAX_MIN_FACTOR + (PARALLAX_MAX_FACTOR - PARALLAX_MIN_FACTOR) * t
+		}
+		src := rl.Rectangle{0, f32(i) * layer_h, layer_w, layer_h}
+
+		// Horizontal scroll, wrapped into [-dst_w, 0) so copies tile across the screen.
+		scroll := cam.target.x * factor
+		start := -(scroll - dst_w * math.floor(scroll / dst_w))
+		for x := start; x < sw; x += dst_w {
+			dst := rl.Rectangle{x, 0, dst_w, sh}
+			rl.DrawTexturePro(tm.parallax, src, dst, {0, 0}, 0, rl.WHITE)
+		}
+	}
+}
+
 // --- internals ---------------------------------------------------------------
+
+// Load a map's parallax sheet by convention: tiles/<mapname>_parallax_bg.png, a
+// vertical stack of equal layers each the map's pixel height. Missing files are
+// fine -- most maps have no backdrop.
+@(private = "file")
+parallax_load :: proc(tm: ^Tilemap, tmx_path: string) {
+	name := tmx_path
+	if idx := strings.last_index(name, "/"); idx >= 0 {
+		name = name[idx + 1:]
+	}
+	if idx := strings.last_index(name, "."); idx >= 0 {
+		name = name[:idx]
+	}
+	path := strings.concatenate({"assets/tiles/", name, "_parallax_bg.png"}, context.temp_allocator)
+
+	data, ok := read_entire_file(path, context.temp_allocator)
+	if !ok {
+		return // no backdrop for this map; not an error
+	}
+	img := rl.LoadImageFromMemory(".png", raw_data(data), i32(len(data)))
+	tm.parallax = rl.LoadTextureFromImage(img)
+	rl.UnloadImage(img)
+	if tm.parallax.id == 0 {
+		return
+	}
+
+	// Layers are authored at the map's pixel height; the sheet stacks N of them.
+	layer_h := tm.height * tm.tile_h
+	if layer_h <= 0 {
+		layer_h = int(tm.parallax.height)
+	}
+	tm.parallax_layer_h = layer_h
+	tm.parallax_layers = max(1, int(tm.parallax.height) / layer_h)
+	tm.has_parallax = true
+}
 
 @(private = "file")
 tileset_load :: proc(tm: ^Tilemap, tsx_path: string) -> bool {

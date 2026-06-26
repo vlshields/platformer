@@ -408,7 +408,7 @@ player_destroy :: proc(p: ^Player) {
 	rl.UnloadTexture(p.fireball_tex)
 }
 
-player_update :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, camera: rl.Camera2D, dt: f32) {
+player_update :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss, camera: rl.Camera2D, dt: f32) {
 	ground_at_start := p.on_ground
 	if ground_at_start {
 		p.jumps_left = MAX_JUMPS
@@ -477,7 +477,7 @@ player_update :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []
 
 	player_update_trail(p, dashing, dt)
 	player_update_aura(p, dt)
-	player_update_aim_and_fire(p, tm, hellbots, weelbots, insects, camera, dt)
+	player_update_aim_and_fire(p, tm, hellbots, weelbots, insects, boss, camera, dt)
 }
 
 // Advance dash and invulnerability timers and start a new dash on key press.
@@ -535,15 +535,20 @@ player_try_reflect :: proc(p: ^Player, b: ^Bullet) -> bool {
 // dodge turns the pack's own fire into a payout. The projectiles still live in
 // their owners' arrays (advanced/retired by the enemy update); this only adds the
 // enemy-collision pass the enemy update deliberately leaves out.
-player_reflected_hits_enemies :: proc(p: ^Player, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect) {
+player_reflected_hits_enemies :: proc(p: ^Player, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss) {
 	for &wb in weelbots {
 		for &b in wb.bullets {
-			reflected_bolt_hits_enemy(p, &b, hellbots, weelbots, insects)
+			reflected_bolt_hits_enemy(p, &b, hellbots, weelbots, insects, boss)
 		}
 	}
 	for &it in insects {
 		for &b in it.venom {
-			reflected_bolt_hits_enemy(p, &b, hellbots, weelbots, insects)
+			reflected_bolt_hits_enemy(p, &b, hellbots, weelbots, insects, boss)
+		}
+	}
+	if boss_is_engaged(boss) {
+		for &b in boss.venom {
+			reflected_bolt_hits_enemy(p, &b, hellbots, weelbots, insects, boss)
 		}
 	}
 }
@@ -552,8 +557,15 @@ player_reflected_hits_enemies :: proc(p: ^Player, hellbots: []Hellbot, weelbots:
 // killing, for Hol) the first it strikes and consuming it. A no-op for projectiles
 // that aren't live and reflected. Mirrors the player-bullet collision order.
 @(private = "file")
-reflected_bolt_hits_enemy :: proc(p: ^Player, b: ^Bullet, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect) {
+reflected_bolt_hits_enemy :: proc(p: ^Player, b: ^Bullet, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss) {
 	if !b.alive || !b.reflected {
+		return
+	}
+	if boss_is_engaged(boss) && boss.active && rl.CheckCollisionPointRec(b.pos, boss.box) {
+		if boss_damage(boss, REFLECT_DAMAGE) {
+			spawn_boss_bounty(p, boss_center(boss^))
+		}
+		b.alive = false
 		return
 	}
 	for &hb in hellbots {
@@ -637,7 +649,7 @@ spawn_afterimage :: proc(p: ^Player) {
 }
 
 @(private = "file")
-player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, camera: rl.Camera2D, dt: f32) {
+player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss, camera: rl.Camera2D, dt: f32) {
 	p.fire_timer -= dt
 
 	pivot := player_rifle_pivot(p^)
@@ -701,8 +713,8 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 	// Fade the flashbang's white screen-flash (drawn by the HUD layer in game.odin).
 	p.flashbang_t = max(0, p.flashbang_t - dt)
 
-	player_update_bullets(p, tm, hellbots, weelbots, insects, dt)
-	player_update_fireballs(p, tm, hellbots, weelbots, insects, dt)
+	player_update_bullets(p, tm, hellbots, weelbots, insects, boss, dt)
+	player_update_fireballs(p, tm, hellbots, weelbots, insects, boss, dt)
 	player_update_hol_orbs(p, dt)
 }
 
@@ -753,7 +765,7 @@ player_throw_flashbang :: proc(p: ^Player, hellbots: []Hellbot, weelbots: []Weel
 // overlaps (without spending itself), and it bursts -- dealing FIREBALL_DAMAGE --
 // on the first enemy it strikes or the first solid tile, also expiring off-map.
 @(private = "file")
-player_update_fireballs :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, dt: f32) {
+player_update_fireballs :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss, dt: f32) {
 	map_w := tilemap_pixel_width(tm)
 	map_h := tilemap_pixel_height(tm)
 	for &f in p.fireballs {
@@ -765,10 +777,10 @@ player_update_fireballs :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, we
 		box := rl.Rectangle{f.pos.x - FIREBALL_HALF, f.pos.y - FIREBALL_HALF, FIREBALL_SIZE, FIREBALL_SIZE}
 
 		// Cancel enemy fire caught in the fireball's footprint; the fireball lives on.
-		fireball_cancel_projectiles(box, weelbots, insects)
+		fireball_cancel_projectiles(box, weelbots, insects, boss)
 
 		// Detonate on the first enemy hit, throwing the ember burst at the impact.
-		if fireball_hits_enemy(p, box, hellbots, weelbots, insects) {
+		if fireball_hits_enemy(p, box, hellbots, weelbots, insects, boss) {
 			spawn_fire_burst(p, f.pos)
 			f.alive = false
 			continue
@@ -851,6 +863,14 @@ spawn_hol_orbs :: proc(p: ^Player, at: rl.Vector2) {
 	}
 }
 
+// A boss is worth a heap of Hol: shed several kills' worth of motes at once.
+BOSS_BOUNTY_KILLS :: 8
+spawn_boss_bounty :: proc(p: ^Player, at: rl.Vector2) {
+	for _ in 0 ..< BOSS_BOUNTY_KILLS {
+		spawn_hol_orbs(p, at)
+	}
+}
+
 // Reel every live Hol mote toward the player: drag bleeds the initial pop while a
 // steady acceleration pulls it inward (capped at a terminal speed), so motes arc
 // out then home in. A mote that reaches the player is banked (+1 Hol) and freed.
@@ -882,7 +902,7 @@ player_update_hol_orbs :: proc(p: ^Player, dt: f32) {
 // Snuff out every enemy projectile (weelbot bolts, insect venom) overlapping the
 // fireball's box. The fireball passes through unharmed; the projectiles just die.
 @(private = "file")
-fireball_cancel_projectiles :: proc(box: rl.Rectangle, weelbots: []Weelbot, insects: []Insect) {
+fireball_cancel_projectiles :: proc(box: rl.Rectangle, weelbots: []Weelbot, insects: []Insect, boss: ^Boss) {
 	for &wb in weelbots {
 		for &b in wb.bullets {
 			if b.alive && rl.CheckCollisionPointRec(b.pos, box) {
@@ -897,12 +917,19 @@ fireball_cancel_projectiles :: proc(box: rl.Rectangle, weelbots: []Weelbot, inse
 			}
 		}
 	}
+	if boss_is_engaged(boss) {
+		for &b in boss.venom {
+			if b.alive && !b.reflected && rl.CheckCollisionPointRec(b.pos, box) {
+				b.alive = false
+			}
+		}
+	}
 }
 
 // Damage the first live enemy the fireball overlaps, returning whether it hit
 // (so the caller can burst the fireball). Mirrors the bullet/enemy collision order.
 @(private = "file")
-fireball_hits_enemy :: proc(p: ^Player, box: rl.Rectangle, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect) -> bool {
+fireball_hits_enemy :: proc(p: ^Player, box: rl.Rectangle, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss) -> bool {
 	for &hb in hellbots {
 		if !hb.active || hb.state == .Dead {
 			continue
@@ -935,6 +962,12 @@ fireball_hits_enemy :: proc(p: ^Player, box: rl.Rectangle, hellbots: []Hellbot, 
 			}
 			return true
 		}
+	}
+	if boss_is_engaged(boss) && boss.active && rl.CheckCollisionRecs(box, boss.box) {
+		if boss_damage(boss, FIREBALL_DAMAGE) {
+			spawn_boss_bounty(p, boss_center(boss^))
+		}
+		return true
 	}
 	return false
 }
@@ -976,7 +1009,7 @@ player_fire :: proc(p: ^Player) {
 }
 
 @(private = "file")
-player_update_bullets :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, dt: f32) {
+player_update_bullets :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss, dt: f32) {
 	map_w := tilemap_pixel_width(tm)
 	map_h := tilemap_pixel_height(tm)
 	for &b in p.bullets {
@@ -984,7 +1017,7 @@ player_update_bullets :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weel
 			continue
 		}
 		b.pos += b.vel * dt
-		if bullet_hits_hellbot(p, b, hellbots) || bullet_hits_weelbot(p, b, weelbots) || bullet_hits_insect(p, b, insects) {
+		if bullet_hits_hellbot(p, b, hellbots) || bullet_hits_weelbot(p, b, weelbots) || bullet_hits_insect(p, b, insects) || bullet_hits_boss(p, b, boss) {
 			spawn_impact_sparks(p, b.pos, b.vel)
 			b.alive = false
 			continue
@@ -1033,6 +1066,22 @@ bullet_hits_weelbot :: proc(p: ^Player, b: Bullet, weelbots: []Weelbot) -> bool 
 			}
 			return true
 		}
+	}
+	return false
+}
+
+// Test a bullet against the boss, if one is in play. A phase-2 killing blow sheds
+// a heap of Hol; phase-1 "death" just rolls her into the next phase (no payout).
+@(private = "file")
+bullet_hits_boss :: proc(p: ^Player, b: Bullet, boss: ^Boss) -> bool {
+	if !boss_is_engaged(boss) || !boss.active {
+		return false
+	}
+	if rl.CheckCollisionPointRec(b.pos, boss.box) {
+		if boss_damage(boss, BULLET_DAMAGE) {
+			spawn_boss_bounty(p, boss_center(boss^))
+		}
+		return true
 	}
 	return false
 }
