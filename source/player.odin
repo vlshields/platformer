@@ -681,8 +681,8 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 	forward := p.facing_left ? f32(180) : 0
 	p.aim_angle = forward + (p.facing_left ? p.aim_vert : -p.aim_vert)
 
-	// Can only shoot with feet on the ground -- never while jumping or falling.
-	if p.on_ground && input_fire_down() && p.fire_timer <= 0 {
+	// Shooting works anywhere -- standing, jumping, or falling.
+	if input_fire_down() && p.fire_timer <= 0 {
 		player_fire(p)
 		p.fire_timer = FIRE_COOLDOWN
 	}
