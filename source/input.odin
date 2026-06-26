@@ -131,6 +131,49 @@ input_restart_pressed :: proc() -> bool {
 	)
 }
 
+// --- menu navigation (used by the upgrade choice screen) ---------------------
+
+// Horizontal menu step this frame: -1 (left) or +1 (right) on a fresh press of the
+// arrow/WASD keys or the D-pad, else 0. Edge-detected so the highlight moves one
+// card per tap rather than racing across.
+input_menu_nav :: proc() -> int {
+	if rl.IsKeyPressed(.LEFT) ||
+	   rl.IsKeyPressed(.A) ||
+	   rl.IsGamepadButtonPressed(GAMEPAD_ID, .LEFT_FACE_LEFT) {
+		return -1
+	}
+	if rl.IsKeyPressed(.RIGHT) ||
+	   rl.IsKeyPressed(.D) ||
+	   rl.IsGamepadButtonPressed(GAMEPAD_ID, .LEFT_FACE_RIGHT) {
+		return 1
+	}
+	return 0
+}
+
+// Confirm edge for a menu selection: Enter/Space, or the gamepad's bottom face
+// button (A / cross).
+input_menu_confirm :: proc() -> bool {
+	if rl.IsKeyPressed(.ENTER) || rl.IsKeyPressed(.SPACE) {
+		return true
+	}
+	return rl.IsGamepadButtonPressed(GAMEPAD_ID, .RIGHT_FACE_DOWN)
+}
+
+// A number-key shortcut (1..3) pressed this frame, or 0 if none -- lets the player
+// jump straight to a menu entry.
+input_menu_index :: proc() -> int {
+	if rl.IsKeyPressed(.ONE) {
+		return 1
+	}
+	if rl.IsKeyPressed(.TWO) {
+		return 2
+	}
+	if rl.IsKeyPressed(.THREE) {
+		return 3
+	}
+	return 0
+}
+
 // World point the rifle should aim at, plus whether there's fresh aim input to
 // apply. On mouse this is always the cursor (ok = true). On gamepad it's a point
 // projected along the right stick -- but only when the stick is pushed past its

@@ -22,7 +22,8 @@ MAX_FALL_SPEED :: 600.0
 MAX_JUMPS :: 2 // ground jump + one air (double) jump
 LAND_MIN_SPEED :: 200.0 // impact speed below which we skip the landing recovery
 
-PLAYER_MAX_HP :: 75
+PLAYER_MAX_HP :: 75 // base ceiling; the Vitality upgrade raises it (see player_max_hp)
+VITALITY_HP_BONUS :: 25 // extra max HP granted by the Vitality upgrade
 BULLET_DAMAGE :: 4 // each laser bolt's bite out of an enemy's health
 
 // Aura shield: a regenerating buffer that soaks damage before it reaches HP.
@@ -41,6 +42,16 @@ DASH_SPEED :: 410.0 // px/s, ~3.3x walk speed
 DASH_DURATION :: 0.26 // seconds the burst (and its i-frames) lasts
 DASH_COOLDOWN :: 0.7 // seconds before another dash is allowed
 
+// Daring Dash upgrade: a dash that bounces enemy projectiles back at the pack.
+// The reflected shot reverses course (with a speed boost) and deals a flat bite
+// to the first enemy it strikes, paying out Hol on a kill like any other.
+REFLECT_SPEED_BOOST :: 1.4 // multiplier on the bounced projectile's speed
+REFLECT_DAMAGE :: 12 // damage a reflected projectile deals to an enemy
+// A reflected shot recolors to a warm palette so it reads as "yours" streaking
+// back at the pack, regardless of the enemy color it came from.
+REFLECT_GLOW_COLOR :: rl.Color{255, 150, 40, 120}
+REFLECT_CORE_COLOR :: rl.Color{255, 240, 170, 255}
+
 Anim_State :: enum {
 	Idle,
 	Run,
@@ -58,9 +69,10 @@ Animation :: struct {
 }
 
 Bullet :: struct {
-	pos:   rl.Vector2,
-	vel:   rl.Vector2,
-	alive: bool,
+	pos:       rl.Vector2,
+	vel:       rl.Vector2,
+	alive:     bool,
+	reflected: bool, // an enemy shot bounced back by a Daring Dash; now hits enemies
 }
 
 // The special attack: a giant fireball lobbed along the aim. It barrels through
@@ -135,6 +147,8 @@ Player :: struct {
 	afterimage_t:  f32, // counts down to the next trail echo while dashing
 	hol:           int, // total Hol currency banked, shown on the HUD
 	hol_orbs:      [MAX_HOL_ORBS]Hol_Orb, // motes in flight from kills to the player
+	upgrades:      [Upgrade]bool, // permanent powerups the player has earned
+	flashbang_t:   f32, // > 0 while the flashbang's white screen-flash fades out
 }
 
 // Rifle overlay: pivot is on the frame's center column at the gun's centerline
@@ -160,6 +174,14 @@ FIREBALL_DAMAGE :: 20
 MAX_FIREBALLS :: 4 // in-flight fireballs (stock is the real limit; this caps overlap)
 FIREBALL_SPEED :: 300.0
 FIREBALL_SIZE :: 16.0 // the sprite (and collision box) is 16x16 world px
+
+// Flashbang upgrade: the special becomes a flash grenade that detonates on the
+// spot, stunning every on-screen enemy and whiting out the view. The screen flash
+// is kept deliberately mild (a soft peak, a single smooth fade, no strobe) so it
+// stays comfortable for light-sensitive players.
+FLASHBANG_STUN :: 5.0 // seconds enemies in sight are frozen
+FLASHBANG_FLASH_TIME :: 1.1 // seconds the white overlay takes to fade out
+FLASHBANG_FLASH_PEAK :: 165 // peak overlay alpha (well under full white)
 FIREBALL_HALF :: FIREBALL_SIZE / 2
 FIREBALL_FRAMES :: 4
 FIREBALL_FPS :: 14.0
@@ -246,7 +268,7 @@ player_init :: proc(p: ^Player, spawn: rl.Vector2) {
 	// Spawn point is a Tiled "point": place the box so its feet rest there.
 	p.spawn = spawn
 	p.box = {spawn.x - HITBOX_W / 2, spawn.y - HITBOX_H, HITBOX_W, HITBOX_H}
-	p.hp = PLAYER_MAX_HP
+	p.hp = player_max_hp(p^)
 	p.aura = AURA_MAX
 	p.fireballs_left = FIREBALL_START_AMMO
 	p.state = .Idle
@@ -257,7 +279,7 @@ player_init :: proc(p: ^Player, spawn: rl.Vector2) {
 player_reset :: proc(p: ^Player) {
 	p.box = {p.spawn.x - HITBOX_W / 2, p.spawn.y - HITBOX_H, HITBOX_W, HITBOX_H}
 	p.vel = {}
-	p.hp = PLAYER_MAX_HP
+	p.hp = player_max_hp(p^)
 	p.aura = AURA_MAX
 	p.aura_delay = 0
 	p.burn_tick = 0
@@ -280,6 +302,7 @@ player_reset :: proc(p: ^Player) {
 	// Banked Hol persists across a reset; only the in-flight motes (which point at
 	// the old world) are cleared.
 	p.hol_orbs = {}
+	p.flashbang_t = 0
 }
 
 // Take a hit. Damage is ignored while invulnerable (e.g. mid-dash). The aura
@@ -314,6 +337,15 @@ player_update_aura :: proc(p: ^Player, dt: f32) {
 
 player_is_dead :: proc(p: Player) -> bool {
 	return p.hp <= 0
+}
+
+// The player's current HP ceiling: the base, plus any owned max-HP upgrades.
+player_max_hp :: proc(p: Player) -> int {
+	hp := PLAYER_MAX_HP
+	if p.upgrades[.Vitality] {
+		hp += VITALITY_HP_BONUS
+	}
+	return hp
 }
 
 // Apply standing-in-fire damage. While burning (and not shielded), tick a fixed
@@ -478,6 +510,90 @@ player_is_invulnerable :: proc(p: Player) -> bool {
 	return p.invuln_timer > 0
 }
 
+// True while the dash burst is active -- the window in which a Daring Dash can
+// reflect projectiles.
+player_is_dashing :: proc(p: Player) -> bool {
+	return p.dash_timer > 0
+}
+
+// If `b` is an enemy projectile the player can reflect this instant -- they're
+// mid-dash, own Daring Dash, and the shot hasn't already been bounced -- send it
+// back: reverse its heading, give it a speed boost, and flag it so it now bites
+// enemies instead of the player. Returns whether the reflection happened.
+player_try_reflect :: proc(p: ^Player, b: ^Bullet) -> bool {
+	if b.reflected || !player_is_dashing(p^) || !p.upgrades[.Daring_Dash] {
+		return false
+	}
+	b.vel = -b.vel * REFLECT_SPEED_BOOST
+	b.reflected = true
+	return true
+}
+
+// Resolve every reflected enemy projectile against the enemies themselves. A shot
+// bounced back by a Daring Dash deals REFLECT_DAMAGE to the first live enemy it
+// overlaps, is consumed on the hit, and sheds Hol on a kill -- so a well-timed
+// dodge turns the pack's own fire into a payout. The projectiles still live in
+// their owners' arrays (advanced/retired by the enemy update); this only adds the
+// enemy-collision pass the enemy update deliberately leaves out.
+player_reflected_hits_enemies :: proc(p: ^Player, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect) {
+	for &wb in weelbots {
+		for &b in wb.bullets {
+			reflected_bolt_hits_enemy(p, &b, hellbots, weelbots, insects)
+		}
+	}
+	for &it in insects {
+		for &b in it.venom {
+			reflected_bolt_hits_enemy(p, &b, hellbots, weelbots, insects)
+		}
+	}
+}
+
+// Test one reflected projectile against every live enemy, damaging (and possibly
+// killing, for Hol) the first it strikes and consuming it. A no-op for projectiles
+// that aren't live and reflected. Mirrors the player-bullet collision order.
+@(private = "file")
+reflected_bolt_hits_enemy :: proc(p: ^Player, b: ^Bullet, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect) {
+	if !b.alive || !b.reflected {
+		return
+	}
+	for &hb in hellbots {
+		if !hb.active || hb.state == .Dead {
+			continue
+		}
+		if rl.CheckCollisionPointRec(b.pos, hb.box) {
+			if hellbot_damage(&hb, REFLECT_DAMAGE) {
+				spawn_hol_orbs(p, hellbot_center(hb))
+			}
+			b.alive = false
+			return
+		}
+	}
+	for &wb in weelbots {
+		if !wb.active || wb.state == .Dead {
+			continue
+		}
+		if rl.CheckCollisionPointRec(b.pos, wb.box) {
+			if weelbot_damage(&wb, REFLECT_DAMAGE) {
+				spawn_hol_orbs(p, weelbot_center(wb))
+			}
+			b.alive = false
+			return
+		}
+	}
+	for &it in insects {
+		if !it.active {
+			continue
+		}
+		if rl.CheckCollisionPointRec(b.pos, it.box) {
+			if insect_damage(&it, REFLECT_DAMAGE) {
+				spawn_hol_orbs(p, insect_center(it))
+			}
+			b.alive = false
+			return
+		}
+	}
+}
+
 // Drop fading echoes of the sprite at a fixed cadence while dashing, and age
 // every live echo toward zero.
 @(private = "file")
@@ -571,11 +687,19 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 		p.fire_timer = FIRE_COOLDOWN
 	}
 
-	// The fireball special fires on press from a limited stock, in air or on ground.
+	// The special fires on press from a limited stock, in air or on ground. The
+	// Flashbang upgrade swaps the lobbed fireball for an on-the-spot flash grenade.
 	if input_special_pressed() && p.fireballs_left > 0 {
-		player_fire_fireball(p)
+		if p.upgrades[.Flashbang] {
+			player_throw_flashbang(p, hellbots, weelbots, insects, camera)
+		} else {
+			player_fire_fireball(p)
+		}
 		p.fireballs_left -= 1
 	}
+
+	// Fade the flashbang's white screen-flash (drawn by the HUD layer in game.odin).
+	p.flashbang_t = max(0, p.flashbang_t - dt)
 
 	player_update_bullets(p, tm, hellbots, weelbots, insects, dt)
 	player_update_fireballs(p, tm, hellbots, weelbots, insects, dt)
@@ -593,6 +717,34 @@ player_fire_fireball :: proc(p: ^Player) {
 		if !f.alive {
 			f = {pos = muzzle, vel = dir * FIREBALL_SPEED, alive = true}
 			return
+		}
+	}
+}
+
+// Detonate a flash grenade on the spot: kick off the white screen-flash and stun
+// every live enemy currently on screen ("in sight") for FLASHBANG_STUN seconds.
+// Visibility is the camera view -- the same test the bots use to gate their own
+// aggro -- so anything the player can see is dazed. Hellbots also have their flame
+// cone cut so a frozen bot stops burning. Flames, bolts, and globs already in the
+// air keep going; this only freezes the enemies themselves.
+@(private = "file")
+player_throw_flashbang :: proc(p: ^Player, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, cam: rl.Camera2D) {
+	p.flashbang_t = FLASHBANG_FLASH_TIME
+	view := camera_view_bounds(cam)
+	for &hb in hellbots {
+		if hb.active && hb.state != .Dead && rl.CheckCollisionRecs(hb.box, view) {
+			hb.stun = FLASHBANG_STUN
+			hb.attack_timer = 0 // cut any active flame cone
+		}
+	}
+	for &wb in weelbots {
+		if wb.active && wb.state != .Dead && rl.CheckCollisionRecs(wb.box, view) {
+			wb.stun = FLASHBANG_STUN
+		}
+	}
+	for &it in insects {
+		if it.active && rl.CheckCollisionRecs(it.box, view) {
+			it.stun = FLASHBANG_STUN
 		}
 	}
 }

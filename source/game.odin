@@ -2,6 +2,7 @@ package game
 
 import "core:c"
 import "core:log"
+import "core:math"
 import "core:strings"
 import rl "vendor:raylib"
 
@@ -10,17 +11,24 @@ WINDOW_H :: 720
 CAMERA_ZOOM :: 3.0
 
 Game :: struct {
-	run:            bool,
-	game_over:      bool,
-	tilemap:        Tilemap,
-	player:         Player,
-	hellbots:       []Hellbot,
-	hellbot_assets: Hellbot_Assets,
-	weelbots:       []Weelbot,
-	weelbot_assets: Weelbot_Assets,
-	insects:        []Insect,
-	insect_assets:  Insect_Assets,
-	camera:         rl.Camera2D,
+	run:              bool,
+	game_over:        bool,
+	tilemap:          Tilemap,
+	player:           Player,
+	hellbots:         []Hellbot,
+	hellbot_assets:   Hellbot_Assets,
+	weelbots:         []Weelbot,
+	weelbot_assets:   Weelbot_Assets,
+	insects:          []Insect,
+	insect_assets:    Insect_Assets,
+	camera:           rl.Camera2D,
+	// Upgrade choice screen: opened once total Hol crosses the milestone, it freezes
+	// the world while the player picks one of `upgrade_n` offered upgrades.
+	choosing_upgrade: bool,
+	upgrade_offered:  bool, // the milestone has been consumed (offer happens once)
+	upgrade_choices:  [MAX_UPGRADE_CHOICES]Upgrade,
+	upgrade_n:        int, // number of valid entries in upgrade_choices
+	upgrade_sel:      int, // highlighted choice index
 }
 
 g: Game
@@ -87,13 +95,19 @@ update :: proc() {
 	// Resolve which device is driving before anything reads input this frame.
 	input_begin_frame()
 
-	// Gameplay is frozen on the game-over screen; only the restart key is live.
-	if g.game_over {
+	// The world freezes for the upgrade choice and the game-over screen; otherwise
+	// it advances, and crossing the Hol milestone opens the (one-time) upgrade offer.
+	if g.choosing_upgrade {
+		upgrade_choice_update()
+	} else if g.game_over {
 		if input_restart_pressed() {
 			restart_game()
 		}
 	} else {
 		update_world(dt)
+		if !g.upgrade_offered && g.player.hol >= UPGRADE_MILESTONE {
+			upgrade_choice_open()
+		}
 	}
 
 	update_camera()
@@ -110,8 +124,14 @@ update :: proc() {
 	hellbots_draw_flames(g.hellbots) // additive glow, drawn last so it reads on top
 	rl.EndMode2D()
 
+	// The flashbang's white-out sits over the world but under the HUD, so the screen
+	// blinds while the readouts stay legible.
+	draw_flashbang_overlay()
+
 	draw_hud()
-	if g.game_over {
+	if g.choosing_upgrade {
+		upgrade_choice_draw()
+	} else if g.game_over {
 		draw_game_over()
 	} else {
 		draw_cursor()
@@ -158,6 +178,8 @@ update_world :: proc(dt: f32) {
 	// tick any lingering poison.
 	weelbots_hit_player(g.weelbots, &g.player)
 	insects_hit_player(g.insects, &g.player)
+	// Bolts/globs a Daring Dash bounced back this frame now bite the pack.
+	player_reflected_hits_enemies(&g.player, g.hellbots, g.weelbots, g.insects)
 	player_apply_venom(&g.player, dt)
 
 	if player_is_dead(g.player) {
@@ -177,10 +199,11 @@ restart_game :: proc() {
 // Player health and aura bars, pinned to the top-left under the FPS counter.
 draw_hud :: proc() {
 	x, y, w, h: i32 = 10, 30, 200, 14
-	frac := clamp(f32(g.player.hp) / PLAYER_MAX_HP, 0, 1)
+	max_hp := player_max_hp(g.player)
+	frac := clamp(f32(g.player.hp) / f32(max_hp), 0, 1)
 	rl.DrawRectangle(x - 2, y - 2, w + 4, h + 4, {0, 0, 0, 160})
 	rl.DrawRectangle(x, y, i32(f32(w) * frac), h, {60, 200, 80, 255})
-	rl.DrawText(rl.TextFormat("HP %d/%d", i32(g.player.hp), i32(PLAYER_MAX_HP)), x + 6, y + 2, 10, rl.WHITE)
+	rl.DrawText(rl.TextFormat("HP %d/%d", i32(g.player.hp), i32(max_hp)), x + 6, y + 2, 10, rl.WHITE)
 
 	// Aura shield bar, drawn just below HP in blue.
 	ay := y + h + 4
@@ -214,6 +237,15 @@ draw_hud :: proc() {
 	hol_color := rl.Color{235, 245, 255, 255}
 	rl.DrawCircle(x + cr, hy + 5, f32(cr), hol_color)
 	rl.DrawText(rl.TextFormat("HOL  %d", i32(g.player.hol)), x + cr * 2 + gap, hy, 12, hol_color)
+
+	// Earned upgrades, listed under the Hol total so active powerups are visible.
+	uy := hy + 16
+	for u in Upgrade {
+		if g.player.upgrades[u] {
+			rl.DrawText(upgrade_info[u].name, x, uy, 10, {255, 220, 120, 255})
+			uy += 12
+		}
+	}
 }
 
 // Replacement cursor for mouse/keyboard play. The OS cursor is hidden at init,
@@ -229,6 +261,34 @@ draw_cursor :: proc() {
 	m := rl.GetMousePosition()
 	rl.DrawRing(m, CURSOR_R - 1, CURSOR_R, 0, 360, 32, CURSOR_COLOR)
 	rl.DrawCircleV(m, 1.5, CURSOR_COLOR)
+}
+
+// The flashbang's white screen-flash: a single full-screen white veil that fades
+// from a mild peak to nothing over its lifetime. A linear fade with a sub-full
+// peak keeps it a soft bloom rather than a harsh strobe, for light-sensitive play.
+draw_flashbang_overlay :: proc() {
+	if g.player.flashbang_t <= 0 {
+		return
+	}
+	frac := clamp(g.player.flashbang_t / FLASHBANG_FLASH_TIME, 0, 1)
+	a := u8(f32(FLASHBANG_FLASH_PEAK) * frac)
+	rl.DrawRectangle(0, 0, rl.GetScreenWidth(), rl.GetScreenHeight(), {255, 255, 255, a})
+}
+
+// A ring of small white sparks orbiting above a stunned enemy, so the daze reads
+// at a glance. `elapsed` is how long the stun has run, which spins the orbit.
+STUN_MARKER_DOTS :: 3
+STUN_MARKER_RADIUS :: 5.0 // orbit radius, world px
+STUN_MARKER_RISE :: 5.0 // how far above the box top the ring floats
+draw_stun_marker :: proc(box: rl.Rectangle, elapsed: f32) {
+	center := rl.Vector2{box.x + box.width / 2, box.y - STUN_MARKER_RISE}
+	spin := elapsed * 4.5 // radians; circles a few times over the stun
+	for i in 0 ..< STUN_MARKER_DOTS {
+		ang := spin + f32(i) * (2 * math.PI / STUN_MARKER_DOTS)
+		// Flatten the orbit on Y so it reads as a ring seen near edge-on.
+		dot := center + {math.cos(ang) * STUN_MARKER_RADIUS, math.sin(ang) * STUN_MARKER_RADIUS * 0.45}
+		rl.DrawCircleV(dot, 1.3, {255, 255, 255, 220})
+	}
 }
 
 // Full-screen death overlay with a restart prompt.

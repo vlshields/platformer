@@ -85,6 +85,7 @@ Insect :: struct {
 	death_time:    f32, // advances while the death clip plays
 	hp:            int,
 	flash:         f32, // 1 on taking a hit, decays to 0 (white hit-flash)
+	stun:          f32, // > 0 while flashbang-stunned: hover/attack AI frozen
 	anim_time:     f32,
 	bob_phase:     f32, // advances each frame to drive the hover bob
 	hover_offset:  rl.Vector2, // per-insect scatter so a swarm fans out instead of stacking
@@ -195,6 +196,15 @@ insect_update :: proc(it: ^Insect, target: rl.Vector2, tm: Tilemap, cam: rl.Came
 	}
 
 	it.flash = max(0, it.flash - dt / INSECT_FLASH_TIME)
+
+	// Stunned by a flashbang: freeze the hover/attack AI and hang in place; globs
+	// already spat keep flying until the daze wears off.
+	if it.stun > 0 {
+		it.stun = max(0, it.stun - dt)
+		insect_update_venom(it, tm, dt)
+		return
+	}
+
 	it.fire_cooldown = max(0, it.fire_cooldown - dt)
 	it.anim_time += dt
 	it.bob_phase += dt
@@ -302,10 +312,16 @@ insect_update_venom :: proc(it: ^Insect, tm: Tilemap, dt: f32) {
 insects_hit_player :: proc(ins: []Insect, p: ^Player) {
 	for &it in ins {
 		for &b in it.venom {
-			if !b.alive {
+			// A reflected glob belongs to the player now; it's resolved against
+			// enemies elsewhere and never bites its bouncer.
+			if !b.alive || b.reflected {
 				continue
 			}
 			if rl.CheckCollisionPointRec(b.pos, p.box) {
+				// A Daring Dash bounces the glob back instead of eating it.
+				if player_try_reflect(p, &b) {
+					continue
+				}
 				player_hit_by_venom(p)
 				b.alive = false
 			}
@@ -352,6 +368,11 @@ insects_draw :: proc(ins: []Insect, assets: Insect_Assets) {
 		if it.hp < INSECT_MAX_HP {
 			insect_draw_health(it)
 		}
+
+		// Dazed sparks circle a flashbang-stunned insect.
+		if it.stun > 0 {
+			draw_stun_marker(it.box, FLASHBANG_STUN - it.stun)
+		}
 	}
 }
 
@@ -378,11 +399,16 @@ insect_draw_death :: proc(it: Insect, assets: Insect_Assets) {
 // streak along its travel so the spit reads as moving.
 @(private = "file")
 insect_draw_venom :: proc(b: Bullet) {
-	dir := b.vel / INSECT_VENOM_SPEED
+	// Reflected globs fly at a boosted speed; normalize by their actual speed so
+	// the trailing streak stays the right length.
+	spd := INSECT_VENOM_SPEED * (b.reflected ? f32(REFLECT_SPEED_BOOST) : 1)
+	dir := b.vel / spd
 	tail := b.pos - dir * LASER_LEN
-	rl.DrawLineEx(tail, b.pos, LASER_GLOW_W, INSECT_VENOM_GLOW_COLOR)
-	rl.DrawCircleV(b.pos, 2.2, INSECT_VENOM_GLOW_COLOR)
-	rl.DrawCircleV(b.pos, 1.4, INSECT_VENOM_CORE_COLOR)
+	glow := b.reflected ? REFLECT_GLOW_COLOR : INSECT_VENOM_GLOW_COLOR
+	core := b.reflected ? REFLECT_CORE_COLOR : INSECT_VENOM_CORE_COLOR
+	rl.DrawLineEx(tail, b.pos, LASER_GLOW_W, glow)
+	rl.DrawCircleV(b.pos, 2.2, glow)
+	rl.DrawCircleV(b.pos, 1.4, core)
 }
 
 @(private = "file")

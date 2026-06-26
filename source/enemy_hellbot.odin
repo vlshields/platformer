@@ -113,6 +113,7 @@ Hellbot :: struct {
 	active:        bool, // false once the death animation has finished
 	hp:            int,
 	flash:         f32, // 1 on taking a hit, decays to 0 (white hit-flash)
+	stun:          f32, // > 0 while flashbang-stunned: AI frozen (flame cone cut)
 	state:         Hellbot_State,
 	anim_time:     f32,
 	aggro:         bool,
@@ -219,6 +220,17 @@ hellbot_update :: proc(hb: ^Hellbot, target: rl.Vector2, tm: Tilemap, dt: f32) {
 		if hb.anim_time >= f32(HELLBOT_DEATH_FRAMES) / HELLBOT_DEATH_FPS {
 			hb.active = false
 		}
+		return
+	}
+
+	// Stunned by a flashbang: freeze the AI and hold position. The flame cone is cut
+	// (attack_timer was zeroed when the stun landed); let any lingering embers fade.
+	if hb.stun > 0 {
+		hb.stun = max(0, hb.stun - dt)
+		hb.vel.x = 0
+		hb.vel.y = min(hb.vel.y + HELLBOT_GRAVITY * dt, HELLBOT_MAX_FALL)
+		hb.on_ground = tilemap_move_box(&hb.box, &hb.vel, tm, dt)
+		hellbot_update_flames(hb, tm, dt)
 		return
 	}
 
@@ -496,6 +508,11 @@ hellbots_draw :: proc(hbs: []Hellbot, assets: Hellbot_Assets) {
 		// A slim health bar floats above any bot that's hurt but still alive.
 		if hb.state != .Dead && hb.hp < HELLBOT_MAX_HP {
 			hellbot_draw_health(hb)
+		}
+
+		// Dazed sparks circle a flashbang-stunned bot.
+		if hb.stun > 0 {
+			draw_stun_marker(hb.box, FLASHBANG_STUN - hb.stun)
 		}
 	}
 }

@@ -76,6 +76,7 @@ Weelbot :: struct {
 	active:        bool,
 	hp:            int,
 	flash:         f32, // 1 on taking a hit, decays to 0 (white hit-flash)
+	stun:          f32, // > 0 while flashbang-stunned: AI frozen until it counts down
 	state:         Weelbot_State,
 	anim_time:     f32,
 	aggro:         bool,
@@ -196,6 +197,17 @@ weelbot_update :: proc(wb: ^Weelbot, target: rl.Vector2, tm: Tilemap, cam: rl.Ca
 		return
 	}
 
+	// Stunned by a flashbang: freeze the AI and hold position (gravity still settles
+	// it), but let shots already in the air keep flying until the daze wears off.
+	if wb.stun > 0 {
+		wb.stun = max(0, wb.stun - dt)
+		wb.vel.x = 0
+		wb.vel.y = min(wb.vel.y + WEELBOT_GRAVITY * dt, WEELBOT_MAX_FALL)
+		wb.on_ground = tilemap_move_box(&wb.box, &wb.vel, tm, dt)
+		weelbot_update_bullets(wb, tm, dt)
+		return
+	}
+
 	wb.fire_cooldown = max(0, wb.fire_cooldown - dt)
 	wb.attack_pose = max(0, wb.attack_pose - dt)
 	// Recoil bleeds toward zero so each shot's kick is a brief snap.
@@ -309,10 +321,16 @@ weelbot_update_bullets :: proc(wb: ^Weelbot, tm: Tilemap, dt: f32) {
 weelbots_hit_player :: proc(wbs: []Weelbot, p: ^Player) {
 	for &wb in wbs {
 		for &b in wb.bullets {
-			if !b.alive {
+			// A reflected bolt belongs to the player now; it's resolved against
+			// enemies elsewhere and never bites its bouncer.
+			if !b.alive || b.reflected {
 				continue
 			}
 			if rl.CheckCollisionPointRec(b.pos, p.box) {
+				// A Daring Dash bounces the bolt back instead of eating it.
+				if player_try_reflect(p, &b) {
+					continue
+				}
 				player_damage(p, WEELBOT_BULLET_DAMAGE)
 				b.alive = false
 			}
@@ -386,6 +404,11 @@ weelbots_draw :: proc(wbs: []Weelbot, assets: Weelbot_Assets) {
 		if wb.state != .Dead && wb.hp < WEELBOT_MAX_HP {
 			weelbot_draw_health(wb)
 		}
+
+		// Dazed sparks circle a flashbang-stunned bot.
+		if wb.stun > 0 {
+			draw_stun_marker(wb.box, FLASHBANG_STUN - wb.stun)
+		}
 	}
 }
 
@@ -422,10 +445,15 @@ weelbot_gun_pivot :: proc(wb: Weelbot) -> rl.Vector2 {
 // bright muzzle-side dot. Mirrors the player's bolt, recolored to read as enemy fire.
 @(private = "file")
 weelbot_draw_laser :: proc(b: Bullet) {
-	dir := b.vel / WEELBOT_BULLET_SPEED
+	// Reflected bolts fly at a boosted speed, so normalize by the speed they're
+	// actually moving at to keep the streak the right length.
+	spd := WEELBOT_BULLET_SPEED * (b.reflected ? f32(REFLECT_SPEED_BOOST) : 1)
+	dir := b.vel / spd
 	tail := b.pos - dir * LASER_LEN
-	rl.DrawLineEx(tail, b.pos, LASER_GLOW_W, WEELBOT_LASER_GLOW_COLOR)
-	rl.DrawLineEx(tail, b.pos, LASER_CORE_W, WEELBOT_LASER_CORE_COLOR)
+	glow := b.reflected ? REFLECT_GLOW_COLOR : WEELBOT_LASER_GLOW_COLOR
+	core := b.reflected ? REFLECT_CORE_COLOR : WEELBOT_LASER_CORE_COLOR
+	rl.DrawLineEx(tail, b.pos, LASER_GLOW_W, glow)
+	rl.DrawLineEx(tail, b.pos, LASER_CORE_W, core)
 	rl.DrawCircleV(b.pos, LASER_CORE_W, rl.WHITE)
 }
 
