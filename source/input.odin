@@ -131,6 +131,15 @@ input_restart_pressed :: proc() -> bool {
 	)
 }
 
+// Edge for claiming an offered upgrade from the HUD prompt: the Q key, or the
+// gamepad's back/select button (the left-of-center menu button).
+input_upgrade_pressed :: proc() -> bool {
+	if rl.IsKeyPressed(.Q) {
+		return true
+	}
+	return rl.IsGamepadButtonPressed(GAMEPAD_ID, .MIDDLE_LEFT)
+}
+
 // --- menu navigation (used by the upgrade choice screen) ---------------------
 
 // Horizontal menu step this frame: -1 (left) or +1 (right) on a fresh press of the
@@ -229,7 +238,8 @@ gamepad_input_active :: proc() -> bool {
 	return(
 		rl.IsGamepadButtonDown(GAMEPAD_ID, .RIGHT_FACE_DOWN) ||
 		rl.IsGamepadButtonDown(GAMEPAD_ID, .RIGHT_FACE_RIGHT) ||
-		rl.IsGamepadButtonDown(GAMEPAD_ID, .MIDDLE_RIGHT) \
+		rl.IsGamepadButtonDown(GAMEPAD_ID, .MIDDLE_RIGHT) ||
+		rl.IsGamepadButtonDown(GAMEPAD_ID, .MIDDLE_LEFT) \
 	)
 }
 
@@ -255,6 +265,7 @@ mouse_kb_input_active :: proc() -> bool {
 		rl.IsKeyDown(.LEFT_SHIFT) ||
 		rl.IsKeyDown(.RIGHT_SHIFT) ||
 		rl.IsKeyDown(.R) ||
+		rl.IsKeyDown(.Q) ||
 		rl.IsKeyDown(.ENTER) \
 	)
 }

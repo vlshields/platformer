@@ -22,13 +22,17 @@ Game :: struct {
 	insects:          []Insect,
 	insect_assets:    Insect_Assets,
 	camera:           rl.Camera2D,
-	// Upgrade choice screen: opened once total Hol crosses the milestone, it freezes
-	// the world while the player picks one of `upgrade_n` offered upgrades.
-	choosing_upgrade: bool,
-	upgrade_offered:  bool, // the milestone has been consumed (offer happens once)
-	upgrade_choices:  [MAX_UPGRADE_CHOICES]Upgrade,
-	upgrade_n:        int, // number of valid entries in upgrade_choices
-	upgrade_sel:      int, // highlighted choice index
+	// Upgrade choice screen: once total Hol crosses the milestone an "Upgrade
+	// Available" prompt flashes in the HUD; pressing the prompt button freezes the
+	// world while the player picks one of `upgrade_n` offered upgrades.
+	choosing_upgrade:    bool,
+	upgrade_offered:     bool, // the milestone has been consumed (offer happens once)
+	upgrade_available:   bool, // crossed the milestone, waiting for the player to claim
+	upgrade_choices:     [MAX_UPGRADE_CHOICES]Upgrade,
+	upgrade_n:           int, // number of valid entries in upgrade_choices
+	upgrade_sel:         int, // highlighted choice index
+	upgrade_prompt_pad:  rl.Texture2D, // "back" button glyph shown for gamepad
+	upgrade_prompt_kb:   rl.Texture2D, // "Q" key glyph shown for keyboard/mouse
 }
 
 g: Game
@@ -57,6 +61,12 @@ init :: proc() {
 
 	g.insect_assets = insect_assets_load()
 	g.insects = insects_spawn(g.tilemap.insect_spawns)
+
+	// Glyphs for the "Upgrade Available" HUD prompt, one per input device.
+	g.upgrade_prompt_pad = rl.LoadTexture(
+		"assets/sprites/input_prompts/Gamepad/xbox_button_back_icon_outline.png",
+	)
+	g.upgrade_prompt_kb = rl.LoadTexture("assets/sprites/input_prompts/keyboard_and_mouse/keyboard_q.png")
 
 	g.camera = {
 		zoom = CAMERA_ZOOM,
@@ -105,7 +115,13 @@ update :: proc() {
 		}
 	} else {
 		update_world(dt)
+		// Crossing the milestone arms the flashing HUD prompt rather than yanking the
+		// player straight into the menu; they open it on their own with the prompt key.
 		if !g.upgrade_offered && g.player.hol >= UPGRADE_MILESTONE {
+			g.upgrade_offered = true
+			g.upgrade_available = true
+		}
+		if g.upgrade_available && input_upgrade_pressed() {
 			upgrade_choice_open()
 		}
 	}
@@ -129,6 +145,9 @@ update :: proc() {
 	draw_flashbang_overlay()
 
 	draw_hud()
+	if g.upgrade_available && !g.choosing_upgrade && !g.game_over {
+		draw_upgrade_prompt()
+	}
 	if g.choosing_upgrade {
 		upgrade_choice_draw()
 	} else if g.game_over {
@@ -248,6 +267,36 @@ draw_hud :: proc() {
 	}
 }
 
+// Flashing "[btn] Upgrade Available" notice pinned to the HUD's top-right while an
+// upgrade is unclaimed. The glyph tracks the active device (back button on a pad,
+// Q on keyboard) so it matches what the player should press to open the screen.
+draw_upgrade_prompt :: proc() {
+	tex := input.device == .Gamepad ? g.upgrade_prompt_pad : g.upgrade_prompt_kb
+
+	label: cstring = "Upgrade Available"
+	fsize: i32 = 20
+	tw := rl.MeasureText(label, fsize)
+
+	icon: f32 = 28 // glyph drawn square, scaled to sit a touch taller than the text
+	gap: i32 = 6
+	margin: i32 = 12
+	total := i32(icon) + gap + tw
+	x := rl.GetScreenWidth() - margin - total
+	y: i32 = 12
+
+	// Smooth pulse between dim and full so the notice reads as "flashing" without a
+	// harsh on/off blink.
+	t := 0.5 + 0.5 * math.sin(f32(rl.GetTime()) * 6)
+	alpha := u8(110 + 145 * t)
+	tint := rl.Color{255, 255, 255, alpha}
+	text_color := rl.Color{255, 220, 120, alpha}
+
+	src := rl.Rectangle{0, 0, f32(tex.width), f32(tex.height)}
+	dst := rl.Rectangle{f32(x), f32(y), icon, icon}
+	rl.DrawTexturePro(tex, src, dst, {0, 0}, 0, tint)
+	rl.DrawText(label, x + i32(icon) + gap, y + (i32(icon) - fsize) / 2, fsize, text_color)
+}
+
 // Replacement cursor for mouse/keyboard play. The OS cursor is hidden at init,
 // so when the mouse is the active device we draw our own crosshair reticle at the
 // pointer in screen space -- the in-world aiming aid shows the rifle's heading,
@@ -351,6 +400,8 @@ shutdown :: proc() {
 	hellbots_destroy(g.hellbots, &g.hellbot_assets)
 	weelbots_destroy(g.weelbots, &g.weelbot_assets)
 	insects_destroy(g.insects, &g.insect_assets)
+	rl.UnloadTexture(g.upgrade_prompt_pad)
+	rl.UnloadTexture(g.upgrade_prompt_kb)
 	tilemap_destroy(&g.tilemap)
 	rl.CloseWindow()
 }

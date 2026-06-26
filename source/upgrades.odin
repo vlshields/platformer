@@ -51,9 +51,9 @@ UPGRADE_CARD_GAP :: 28
 
 // Open the upgrade choice screen with up to three upgrades the player doesn't yet
 // own. Freezes the world (see update()) until a pick is made. With nothing left to
-// offer, the milestone is simply consumed without a prompt.
+// offer, the prompt is simply dismissed without a screen.
 upgrade_choice_open :: proc() {
-	g.upgrade_offered = true
+	g.upgrade_available = false
 
 	n := 0
 	for u in Upgrade {
