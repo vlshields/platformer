@@ -25,12 +25,18 @@ LAND_MIN_SPEED :: 200.0 // impact speed below which we skip the landing recovery
 PLAYER_MAX_HP :: 75 // base ceiling; the Vitality upgrade raises it (see player_max_hp)
 VITALITY_HP_BONUS :: 25 // extra max HP granted by the Vitality upgrade
 BULLET_DAMAGE :: 4 // each laser bolt's bite out of an enemy's health
+CRIT_CHANCE :: 3 // percent chance a Mission Critical bullet crits
+CRIT_MULTIPLIER :: 3 // a crit deals this many times the base bullet damage
+MAX_CRIT_LABELS :: 16
+CRIT_LABEL_LIFE :: 0.7 // seconds a floating "CRIT!" label lingers
+CRIT_LABEL_RISE :: 30.0 // px/s a "CRIT!" label drifts upward as it fades
 
 // Aura shield: a regenerating buffer that soaks damage before it reaches HP.
 // Overflow past the aura spills into HP. HP itself never regenerates -- only the
 // aura does, after a quiet spell with no incoming damage. The recharge delay is
 // longer when a hit drops the aura all the way to empty (a "break").
 AURA_MAX :: 50
+EXTRA_AURA_BONUS :: 10 // extra aura cap granted by the Extra Aura upgrade
 AURA_REGEN_RATE :: 25.0 // aura points restored per second once recharging
 AURA_REGEN_DELAY :: 2.0 // seconds of no damage before a partial aura recharges
 AURA_BROKEN_DELAY :: 4.0 // seconds before a fully-broken aura recharges
@@ -103,6 +109,13 @@ Hol_Orb :: struct {
 	active: bool,
 }
 
+// A floating "CRIT!" label spawned where a Mission Critical bullet lands, drawn
+// for debugging. `life` counts down; the label is free when it reaches zero.
+Crit_Label :: struct {
+	pos:  rl.Vector2,
+	life: f32,
+}
+
 // A frozen echo of the player sprite, dropped along the dash path. Each one
 // fades from a cool tint to nothing over its `life`, forming the dash trail.
 Afterimage :: struct {
@@ -142,6 +155,7 @@ Player :: struct {
 	fire_particles: [MAX_FIRE_PARTICLES]Spark, // embers from fireball detonations
 	venom_particles: [MAX_VENOM_PARTICLES]Spark, // green droplets from venom-bottle shatters
 	sparks:        [MAX_SPARKS]Spark,
+	crit_labels:   [MAX_CRIT_LABELS]Crit_Label, // floating "CRIT!" debug text from crits
 	dash_timer:    f32, // > 0 while the dash burst is active
 	dash_cooldown: f32, // > 0 while the dash is locked out
 	dash_dir:      f32, // -1 or +1, the locked direction of the active dash
@@ -299,7 +313,7 @@ player_init :: proc(p: ^Player, spawn: rl.Vector2) {
 	p.spawn = spawn
 	p.box = {spawn.x - HITBOX_W / 2, spawn.y - HITBOX_H, HITBOX_W, HITBOX_H}
 	p.hp = player_max_hp(p^)
-	p.aura = AURA_MAX
+	p.aura = player_aura_max(p^)
 	p.fireballs_left = FIREBALL_START_AMMO
 	p.state = .Idle
 }
@@ -310,7 +324,7 @@ player_reset :: proc(p: ^Player) {
 	p.box = {p.spawn.x - HITBOX_W / 2, p.spawn.y - HITBOX_H, HITBOX_W, HITBOX_H}
 	p.vel = {}
 	p.hp = player_max_hp(p^)
-	p.aura = AURA_MAX
+	p.aura = player_aura_max(p^)
 	p.aura_delay = 0
 	p.burn_tick = 0
 	p.venom_timer = 0
@@ -329,6 +343,7 @@ player_reset :: proc(p: ^Player) {
 	p.fire_particles = {}
 	p.venom_particles = {}
 	p.sparks = {}
+	p.crit_labels = {}
 	p.afterimages = {}
 	// Banked Hol persists across a reset; only the in-flight motes (which point at
 	// the old world) are cleared.
@@ -361,8 +376,9 @@ player_update_aura :: proc(p: ^Player, dt: f32) {
 		p.aura_delay = max(0, p.aura_delay - dt)
 		return
 	}
-	if p.aura < AURA_MAX {
-		p.aura = min(AURA_MAX, p.aura + AURA_REGEN_RATE * dt)
+	cap := player_aura_max(p^)
+	if p.aura < cap {
+		p.aura = min(cap, p.aura + AURA_REGEN_RATE * dt)
 	}
 }
 
@@ -377,6 +393,15 @@ player_max_hp :: proc(p: Player) -> int {
 		hp += VITALITY_HP_BONUS
 	}
 	return hp
+}
+
+// The player's current aura ceiling: the base, plus the Extra Aura upgrade.
+player_aura_max :: proc(p: Player) -> f32 {
+	cap := f32(AURA_MAX)
+	if p.upgrades[.Extra_Aura] {
+		cap += EXTRA_AURA_BONUS
+	}
+	return cap
 }
 
 // Apply standing-in-fire damage. While burning (and not shielded), tick a fixed
@@ -1229,6 +1254,29 @@ player_update_bullets :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weel
 	player_update_sparks(p, dt)
 }
 
+// Damage one bullet hit deals to an enemy. With Mission Critical, every hit has a
+// small chance to crit for a multiple of the base; a crit drops a "CRIT!" label at
+// the impact for debugging.
+@(private = "file")
+bullet_damage :: proc(p: ^Player, at: rl.Vector2) -> int {
+	if p.upgrades[.Mission_Critical] && rl.GetRandomValue(1, 100) <= CRIT_CHANCE {
+		spawn_crit_label(p, at)
+		return BULLET_DAMAGE * CRIT_MULTIPLIER
+	}
+	return BULLET_DAMAGE
+}
+
+// Park a "CRIT!" label at the impact point, reusing the first expired slot.
+@(private = "file")
+spawn_crit_label :: proc(p: ^Player, at: rl.Vector2) {
+	for &c in p.crit_labels {
+		if c.life <= 0 {
+			c = {pos = at, life = CRIT_LABEL_LIFE}
+			return
+		}
+	}
+}
+
 // Test a bullet against every live hellbot, damaging the first one it strikes.
 // A killing blow sheds Hol motes at the corpse.
 @(private = "file")
@@ -1238,7 +1286,7 @@ bullet_hits_hellbot :: proc(p: ^Player, b: Bullet, hellbots: []Hellbot) -> bool 
 			continue
 		}
 		if rl.CheckCollisionPointRec(b.pos, hb.box) {
-			if hellbot_damage(&hb, BULLET_DAMAGE) {
+			if hellbot_damage(&hb, bullet_damage(p, b.pos)) {
 				spawn_hol_orbs(p, hellbot_center(hb))
 			}
 			return true
@@ -1256,7 +1304,7 @@ bullet_hits_weelbot :: proc(p: ^Player, b: Bullet, weelbots: []Weelbot) -> bool 
 			continue
 		}
 		if rl.CheckCollisionPointRec(b.pos, wb.box) {
-			if weelbot_damage(&wb, BULLET_DAMAGE) {
+			if weelbot_damage(&wb, bullet_damage(p, b.pos)) {
 				spawn_hol_orbs(p, weelbot_center(wb))
 			}
 			return true
@@ -1273,7 +1321,7 @@ bullet_hits_boss :: proc(p: ^Player, b: Bullet, boss: ^Boss) -> bool {
 		return false
 	}
 	if rl.CheckCollisionPointRec(b.pos, boss.box) {
-		if boss_damage(boss, BULLET_DAMAGE) {
+		if boss_damage(boss, bullet_damage(p, b.pos)) {
 			spawn_boss_bounty(p, boss_center(boss^))
 		}
 		return true
@@ -1290,7 +1338,7 @@ bullet_hits_insect :: proc(p: ^Player, b: Bullet, insects: []Insect) -> bool {
 			continue
 		}
 		if rl.CheckCollisionPointRec(b.pos, it.box) {
-			if insect_damage(&it, BULLET_DAMAGE) {
+			if insect_damage(&it, bullet_damage(p, b.pos)) {
 				spawn_hol_orbs(p, insect_center(it))
 			}
 			return true
@@ -1332,6 +1380,14 @@ player_update_sparks :: proc(p: ^Player, dt: f32) {
 		s.life -= dt
 		s.vel.y += SPARK_GRAVITY * dt
 		s.pos += s.vel * dt
+	}
+	// Float each live "CRIT!" label upward as it ages out.
+	for &c in p.crit_labels {
+		if c.life <= 0 {
+			continue
+		}
+		c.life -= dt
+		c.pos.y -= CRIT_LABEL_RISE * dt
 	}
 }
 
@@ -1476,6 +1532,16 @@ player_draw :: proc(p: Player) {
 		color := LASER_CORE_COLOR
 		color.a = u8(255 * t)
 		rl.DrawCircleV(s.pos, 0.6 + t, color)
+	}
+
+	// Debug "CRIT!" labels: green text that floats up and fades where a crit landed.
+	for c in p.crit_labels {
+		if c.life <= 0 {
+			continue
+		}
+		t := clamp(c.life / CRIT_LABEL_LIFE, 0, 1)
+		col := rl.Color{0, 230, 60, u8(255 * t)}
+		rl.DrawText("CRIT!", i32(c.pos.x), i32(c.pos.y), 10, col)
 	}
 
 	player_draw_hol_orbs(p)

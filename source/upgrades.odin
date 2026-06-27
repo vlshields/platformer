@@ -16,6 +16,8 @@ Upgrade :: enum {
 	Vitality,
 	Flashbang,
 	Poison_Cocktail,
+	Mission_Critical,
+	Extra_Aura,
 }
 
 // Display copy for one upgrade. `desc` is drawn with raylib's multiline DrawText,
@@ -41,6 +43,14 @@ upgrade_info := [Upgrade]Upgrade_Info {
 	.Poison_Cocktail =  {
 		name = "POISON COCKTAIL",
 		desc = "Your special becomes\na venom bottle that\nshatters on impact:\n15 damage, plus 11\nmore poison damage\nover 4 seconds.",
+	},
+	.Mission_Critical =  {
+		name = "MISSION CRITICAL",
+		desc = "Your primary attack\nprojectiles have a\n3% chance to deal\ncritical damage.",
+	},
+	.Extra_Aura =  {
+		name = "EXTRA AURA",
+		desc = "+10 aura to\nyour shield.",
 	},
 }
 
@@ -125,6 +135,11 @@ upgrade_choice_confirm :: proc() {
 	// adds rather than just raising an unfilled ceiling.
 	if picked == .Vitality {
 		g.player.hp += VITALITY_HP_BONUS
+	}
+	// Extra Aura's bonus is granted as current aura too, topping off the shield to
+	// its new, higher cap rather than leaving the added headroom empty.
+	if picked == .Extra_Aura {
+		g.player.aura += EXTRA_AURA_BONUS
 	}
 	g.choosing_upgrade = false
 }

@@ -296,10 +296,11 @@ draw_hud :: proc() {
 
 	// Aura shield bar, drawn just below HP in blue.
 	ay := y + h + 4
-	afrac := clamp(g.player.aura / AURA_MAX, 0, 1)
+	aura_max := player_aura_max(g.player)
+	afrac := clamp(g.player.aura / aura_max, 0, 1)
 	rl.DrawRectangle(x - 2, ay - 2, w + 4, h + 4, {0, 0, 0, 160})
 	rl.DrawRectangle(x, ay, i32(f32(w) * afrac), h, {70, 150, 240, 255})
-	rl.DrawText(rl.TextFormat("AURA %d/%d", i32(g.player.aura), i32(AURA_MAX)), x + 6, ay + 2, 10, rl.WHITE)
+	rl.DrawText(rl.TextFormat("AURA %d/%d", i32(g.player.aura), i32(aura_max)), x + 6, ay + 2, 10, rl.WHITE)
 
 	// Special-attack charges as a row of pips (filled = available, hollow = spent),
 	// generic so the readout doesn't bake in any one attack's name. A "SPECIALS"
