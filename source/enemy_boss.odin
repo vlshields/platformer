@@ -503,6 +503,9 @@ boss_draw :: proc(b: Boss, assets: Boss_Assets) {
 		rl.BeginShaderMode(assets.flash_shader)
 		rl.DrawTexturePro(assets.flap, src, dst, {}, 0, rl.WHITE)
 		rl.EndShaderMode()
+	} else if !b.dying && poison_overlay_begin(b.poison_timer) {
+		rl.DrawTexturePro(assets.flap, src, dst, {}, 0, rl.WHITE)
+		rl.EndShaderMode()
 	} else {
 		rl.DrawTexturePro(assets.flap, src, dst, {}, 0, tint)
 	}

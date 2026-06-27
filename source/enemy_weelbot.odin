@@ -392,6 +392,9 @@ weelbots_draw :: proc(wbs: []Weelbot, assets: Weelbot_Assets) {
 			rl.BeginShaderMode(assets.flash_shader)
 			rl.DrawTexturePro(tex, src, dst, {}, 0, rl.WHITE)
 			rl.EndShaderMode()
+		} else if poison_overlay_begin(wb.poison_timer) {
+			rl.DrawTexturePro(tex, src, dst, {}, 0, rl.WHITE)
+			rl.EndShaderMode()
 		} else {
 			rl.DrawTexturePro(tex, src, dst, {}, 0, rl.WHITE)
 		}

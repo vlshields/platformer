@@ -1448,13 +1448,13 @@ player_draw :: proc(p: Player) {
 		FRAME_SIZE,
 		FRAME_SIZE,
 	}
-	// While poisoned, pulse the body toward a sickly green so the venom reads.
-	body_tint := rl.WHITE
-	if p.venom_timer > 0 {
-		pulse := 0.5 + 0.5 * math.sin(p.venom_timer * 18)
-		body_tint = {u8(180 + 75 * (1 - pulse)), 255, u8(180 + 75 * (1 - pulse)), 255}
+	// While poisoned, route the body through the shared green poison shader so the
+	// venom reads the same on the player as it does on the enemies.
+	poisoned := poison_overlay_begin(p.venom_timer)
+	rl.DrawTexturePro(anim.texture, src, dst, {}, 0, rl.WHITE)
+	if poisoned {
+		rl.EndShaderMode()
 	}
-	rl.DrawTexturePro(anim.texture, src, dst, {}, 0, body_tint)
 
 	// Rifle overlay, rotated to the aim angle about its pivot. When facing left
 	// we flip the frame vertically (and mirror the pivot's row) so the gun stays

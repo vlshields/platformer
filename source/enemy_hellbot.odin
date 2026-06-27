@@ -503,6 +503,9 @@ hellbots_draw :: proc(hbs: []Hellbot, assets: Hellbot_Assets) {
 			rl.BeginShaderMode(assets.flash_shader)
 			rl.DrawTexturePro(tex, src, dst, {}, 0, rl.WHITE)
 			rl.EndShaderMode()
+		} else if poison_overlay_begin(hb.poison_timer) {
+			rl.DrawTexturePro(tex, src, dst, {}, 0, rl.WHITE)
+			rl.EndShaderMode()
 		} else {
 			rl.DrawTexturePro(tex, src, dst, {}, 0, rl.WHITE)
 		}

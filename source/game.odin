@@ -10,6 +10,39 @@ WINDOW_W :: 1280
 WINDOW_H :: 720
 CAMERA_ZOOM :: 3.0
 
+// Poison fragment shader: blends the sprite toward a sickly green by `poison`
+// (0..1), keeping the original alpha so only the lit silhouette tints. The pulse
+// is computed on the CPU and fed in as the uniform, so the green throbs while the
+// venom ticks (see `poison_overlay_begin`). Desktop runs GLSL 330; web (GLES)
+// needs the #version 100 variant -- mirrors the hit-flash shader.
+when ODIN_OS == .JS {
+	POISON_FS :: `#version 100
+precision mediump float;
+varying vec2 fragTexCoord;
+varying vec4 fragColor;
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+uniform float poison;
+void main() {
+	vec4 texel = texture2D(texture0, fragTexCoord) * colDiffuse * fragColor;
+	gl_FragColor = vec4(mix(texel.rgb, vec3(0.25, 1.0, 0.25), poison), texel.a);
+}
+`
+} else {
+	POISON_FS :: `#version 330
+in vec2 fragTexCoord;
+in vec4 fragColor;
+out vec4 finalColor;
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+uniform float poison;
+void main() {
+	vec4 texel = texture(texture0, fragTexCoord) * colDiffuse * fragColor;
+	finalColor = vec4(mix(texel.rgb, vec3(0.25, 1.0, 0.25), poison), texel.a);
+}
+`
+}
+
 Game :: struct {
 	run:              bool,
 	game_over:        bool,
@@ -25,6 +58,8 @@ Game :: struct {
 	boss_fight_active: bool, // set when the player trips the arena trigger; seals the room
 	boss:             Boss,
 	boss_assets:      Boss_Assets,
+	poison_shader:    rl.Shader, // shared green pulse drawn over any poisoned entity
+	poison_loc:       i32, // location of the poison shader's `poison` uniform
 	// Upgrade choice screen: once total Hol crosses the milestone an "Upgrade
 	// Available" prompt flashes in the HUD; pressing the prompt button freezes the
 	// world while the player picks one of `upgrade_n` offered upgrades.
@@ -55,6 +90,9 @@ init :: proc() {
 	rl.HideCursor() // the aiming aid replaces the cursor as the mouse's aim indicator
 
 	input_init()
+
+	g.poison_shader = rl.LoadShaderFromMemory(nil, strings.clone_to_cstring(POISON_FS, context.temp_allocator))
+	g.poison_loc = rl.GetShaderLocation(g.poison_shader, "poison")
 
 	tm, ok := tilemap_load("assets/maps/level1.tmx")
 	if !ok {
@@ -495,6 +533,21 @@ camera_view_bounds :: proc(cam: rl.Camera2D) -> rl.Rectangle {
 	return {top_left.x, top_left.y, bottom_right.x - top_left.x, bottom_right.y - top_left.y}
 }
 
+// Begin the shared poison overlay shader for an entity whose venom DOT (`timer`)
+// is ticking, returning whether it was begun -- callers draw the sprite and, if
+// true, follow with rl.EndShaderMode(). The green throbs via a fast pulse and
+// stays semitransparent so the underlying sprite still reads through it.
+poison_overlay_begin :: proc(timer: f32) -> bool {
+	if timer <= 0 {
+		return false
+	}
+	pulse := 0.5 + 0.5 * math.sin(timer * 18)
+	strength := f32(0.3 + 0.4 * pulse) // 0.3..0.7: green reads but never fully hides the sprite
+	rl.SetShaderValue(g.poison_shader, g.poison_loc, &strength, .FLOAT)
+	rl.BeginShaderMode(g.poison_shader)
+	return true
+}
+
 // In a web build, this is called when the browser changes size.
 parent_window_size_changed :: proc(w, h: int) {
 	rl.SetWindowSize(c.int(w), c.int(h))
@@ -506,6 +559,7 @@ shutdown :: proc() {
 	weelbots_destroy(g.weelbots, &g.weelbot_assets)
 	insects_destroy(g.insects, &g.insect_assets)
 	boss_assets_destroy(&g.boss_assets)
+	rl.UnloadShader(g.poison_shader)
 	rl.UnloadTexture(g.upgrade_prompt_pad)
 	rl.UnloadTexture(g.upgrade_prompt_kb)
 	tilemap_destroy(&g.tilemap)

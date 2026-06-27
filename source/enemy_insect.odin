@@ -362,6 +362,9 @@ insects_draw :: proc(ins: []Insect, assets: Insect_Assets) {
 			rl.BeginShaderMode(assets.flash_shader)
 			rl.DrawTexturePro(assets.flap, src, dst, {}, 0, rl.WHITE)
 			rl.EndShaderMode()
+		} else if poison_overlay_begin(it.poison_timer) {
+			rl.DrawTexturePro(assets.flap, src, dst, {}, 0, rl.WHITE)
+			rl.EndShaderMode()
 		} else {
 			rl.DrawTexturePro(assets.flap, src, dst, {}, 0, rl.WHITE)
 		}
