@@ -44,6 +44,14 @@ init :: proc() {
 	g.run = true
 	rl.SetConfigFlags({.WINDOW_RESIZABLE, .VSYNC_HINT})
 	rl.InitWindow(WINDOW_W, WINDOW_H, "Platformer")
+
+	// Start in fullscreen at the monitor's native resolution. Sizing the window
+	// to the monitor before toggling avoids the stretched/letterboxed result you
+	// get when the fullscreen resolution doesn't match the window.
+	monitor := rl.GetCurrentMonitor()
+	rl.SetWindowSize(rl.GetMonitorWidth(monitor), rl.GetMonitorHeight(monitor))
+	rl.ToggleFullscreen()
+
 	rl.HideCursor() // the aiming aid replaces the cursor as the mouse's aim indicator
 
 	input_init()

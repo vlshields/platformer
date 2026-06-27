@@ -15,14 +15,17 @@
 			overflow: hidden; 
 			background-color: black;
 		}
-		canvas.game_canvas { 
-			border: 0px none; 
+		canvas.game_canvas {
+			border: 0px none;
 			background-color: black;
-			padding-left: 0;
-			padding-right: 0;
-			margin-left: auto;
-			margin-right: auto;
+			padding: 0;
+			margin: 0;
 			display: block;
+			position: fixed;
+			top: 0;
+			left: 0;
+			width: 100vw;
+			height: 100vh;
 		}
 	</style>
 </head>
@@ -64,12 +67,32 @@
 
 				function send_resize() {
 					var canvas = document.getElementById('canvas');
+					// Match the canvas drawing buffer to the full browser
+					// viewport so the game renders fullscreen in the page.
+					canvas.width = window.innerWidth;
+					canvas.height = window.innerHeight;
 					e.web_window_size_changed(canvas.width, canvas.height);
 				}
 
 				window.addEventListener('resize', function(event) {
 					send_resize();
 				}, true);
+
+				// Browsers only allow true (F11-style) fullscreen in response to
+				// a user gesture, so request it on the first interaction. Until
+				// then the canvas already fills the viewport (see send_resize).
+				function request_fullscreen() {
+					var canvas = document.getElementById('canvas');
+					var fn = canvas.requestFullscreen || canvas.webkitRequestFullscreen || canvas.mozRequestFullScreen || canvas.msRequestFullscreen;
+					if (fn) { fn.call(canvas); }
+				}
+				function on_first_gesture() {
+					request_fullscreen();
+					window.removeEventListener('pointerdown', on_first_gesture, true);
+					window.removeEventListener('keydown', on_first_gesture, true);
+				}
+				window.addEventListener('pointerdown', on_first_gesture, true);
+				window.addEventListener('keydown', on_first_gesture, true);
 
 				// This can probably be done better: Ideally we'd feed the
 				// initial size to `main_start`. But there seems to be a
