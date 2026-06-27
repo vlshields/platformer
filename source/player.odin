@@ -75,10 +75,12 @@ Animation :: struct {
 }
 
 Bullet :: struct {
-	pos:       rl.Vector2,
-	vel:       rl.Vector2,
-	alive:     bool,
-	reflected: bool, // an enemy shot bounced back by a Daring Dash; now hits enemies
+	pos:          rl.Vector2,
+	vel:          rl.Vector2,
+	alive:        bool,
+	reflected:    bool, // an enemy shot bounced back by a Daring Dash; now hits enemies
+	bounces_left: int, // Bounce Around: ricochets remaining after striking an enemy
+	last_hit:     rawptr, // the enemy struck last, skipped so a ricochet can't double-tap it
 }
 
 // The special attack: a giant fireball lobbed along the aim. It barrels through
@@ -182,6 +184,7 @@ AIM_LIMIT :: 85.0
 MAX_BULLETS :: 64
 BULLET_SPEED :: 460.0
 FIRE_COOLDOWN :: 0.14 // seconds between shots
+BOUNCE_MAX :: 2 // Bounce Around: ricochets a shot makes to nearby enemies
 
 // Fireball special: a 16x16 flame sprite (4 frames) that flies along the aim,
 // cancels enemy projectiles it passes over, and detonates for FIREBALL_DAMAGE on
@@ -774,7 +777,7 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 	// Fade the flashbang's white screen-flash (drawn by the HUD layer in game.odin).
 	p.flashbang_t = max(0, p.flashbang_t - dt)
 
-	player_update_bullets(p, tm, hellbots, weelbots, insects, boss, dt)
+	player_update_bullets(p, tm, hellbots, weelbots, insects, boss, camera, dt)
 	player_update_fireballs(p, tm, hellbots, weelbots, insects, boss, dt)
 	player_tick_enemy_poison(p, hellbots, weelbots, insects, boss, dt)
 	player_update_hol_orbs(p, dt)
@@ -1220,16 +1223,57 @@ player_fire :: proc(p: ^Player) {
 	dir := rl.Vector2{math.cos(rad), math.sin(rad)}
 	muzzle := player_rifle_pivot(p^) + dir * RIFLE_BARREL_LEN
 	p.gun_recoil = 1 // full kick this shot; decays over the next frames
+	bounces := p.upgrades[.Bounce_Around] ? BOUNCE_MAX : 0
 	for &b in p.bullets {
 		if !b.alive {
-			b = {pos = muzzle, vel = dir * BULLET_SPEED, alive = true}
+			b = {pos = muzzle, vel = dir * BULLET_SPEED, alive = true, bounces_left = bounces}
 			return
 		}
 	}
 }
 
+// Nearest live enemy whose box overlaps the viewport, measured from `from` and
+// skipping `exclude` (the enemy a ricochet just struck). Returns its center and
+// whether anything qualified -- the target for a Bounce Around ricochet.
 @(private = "file")
-player_update_bullets :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss, dt: f32) {
+nearest_enemy_in_view :: proc(from: rl.Vector2, view: rl.Rectangle, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss, exclude: rawptr) -> (rl.Vector2, bool) {
+	best: rl.Vector2
+	best_d := max(f32)
+	found := false
+	consider :: proc(from, c: rl.Vector2, best: ^rl.Vector2, best_d: ^f32, found: ^bool) {
+		d := (c.x - from.x) * (c.x - from.x) + (c.y - from.y) * (c.y - from.y)
+		if d < best_d^ {
+			best_d^ = d
+			best^ = c
+			found^ = true
+		}
+	}
+	for &hb in hellbots {
+		if !hb.active || hb.state == .Dead || rawptr(&hb) == exclude || !rl.CheckCollisionRecs(hb.box, view) {
+			continue
+		}
+		consider(from, hellbot_center(hb), &best, &best_d, &found)
+	}
+	for &wb in weelbots {
+		if !wb.active || wb.state == .Dead || rawptr(&wb) == exclude || !rl.CheckCollisionRecs(wb.box, view) {
+			continue
+		}
+		consider(from, weelbot_center(wb), &best, &best_d, &found)
+	}
+	for &it in insects {
+		if !it.active || rawptr(&it) == exclude || !rl.CheckCollisionRecs(it.box, view) {
+			continue
+		}
+		consider(from, insect_center(it), &best, &best_d, &found)
+	}
+	if boss_is_engaged(boss) && boss.active && rawptr(boss) != exclude && rl.CheckCollisionRecs(boss.box, view) {
+		consider(from, boss_center(boss^), &best, &best_d, &found)
+	}
+	return best, found
+}
+
+@(private = "file")
+player_update_bullets :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss, camera: rl.Camera2D, dt: f32) {
 	map_w := tilemap_pixel_width(tm)
 	map_h := tilemap_pixel_height(tm)
 	for &b in p.bullets {
@@ -1237,8 +1281,22 @@ player_update_bullets :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weel
 			continue
 		}
 		b.pos += b.vel * dt
-		if bullet_hits_hellbot(p, b, hellbots) || bullet_hits_weelbot(p, b, weelbots) || bullet_hits_insect(p, b, insects) || bullet_hits_boss(p, b, boss) {
+		hit: rawptr
+		if bullet_hits_hellbot(p, &b, hellbots, &hit) || bullet_hits_weelbot(p, &b, weelbots, &hit) || bullet_hits_insect(p, &b, insects, &hit) || bullet_hits_boss(p, &b, boss, &hit) {
 			spawn_impact_sparks(p, b.pos, b.vel)
+			// Bounce Around: redirect what's left of the shot at the nearest other
+			// enemy still on screen, instead of letting it die on this hit.
+			if b.bounces_left > 0 {
+				if target, ok := nearest_enemy_in_view(b.pos, camera_view_bounds(camera), hellbots, weelbots, insects, boss, hit); ok {
+					dir := target - b.pos
+					if d := math.sqrt(dir.x * dir.x + dir.y * dir.y); d > 0 {
+						b.vel = dir / d * BULLET_SPEED
+						b.bounces_left -= 1
+						b.last_hit = hit // don't let the ricochet immediately re-strike this one
+						continue
+					}
+				}
+			}
 			b.alive = false
 			continue
 		}
@@ -1280,15 +1338,16 @@ spawn_crit_label :: proc(p: ^Player, at: rl.Vector2) {
 // Test a bullet against every live hellbot, damaging the first one it strikes.
 // A killing blow sheds Hol motes at the corpse.
 @(private = "file")
-bullet_hits_hellbot :: proc(p: ^Player, b: Bullet, hellbots: []Hellbot) -> bool {
+bullet_hits_hellbot :: proc(p: ^Player, b: ^Bullet, hellbots: []Hellbot, hit: ^rawptr) -> bool {
 	for &hb in hellbots {
-		if !hb.active || hb.state == .Dead {
+		if !hb.active || hb.state == .Dead || rawptr(&hb) == b.last_hit {
 			continue
 		}
 		if rl.CheckCollisionPointRec(b.pos, hb.box) {
 			if hellbot_damage(&hb, bullet_damage(p, b.pos)) {
 				spawn_hol_orbs(p, hellbot_center(hb))
 			}
+			hit^ = rawptr(&hb)
 			return true
 		}
 	}
@@ -1298,15 +1357,16 @@ bullet_hits_hellbot :: proc(p: ^Player, b: Bullet, hellbots: []Hellbot) -> bool 
 // Test a bullet against every live weelbot, damaging the first one it strikes.
 // A killing blow sheds Hol motes at the corpse.
 @(private = "file")
-bullet_hits_weelbot :: proc(p: ^Player, b: Bullet, weelbots: []Weelbot) -> bool {
+bullet_hits_weelbot :: proc(p: ^Player, b: ^Bullet, weelbots: []Weelbot, hit: ^rawptr) -> bool {
 	for &wb in weelbots {
-		if !wb.active || wb.state == .Dead {
+		if !wb.active || wb.state == .Dead || rawptr(&wb) == b.last_hit {
 			continue
 		}
 		if rl.CheckCollisionPointRec(b.pos, wb.box) {
 			if weelbot_damage(&wb, bullet_damage(p, b.pos)) {
 				spawn_hol_orbs(p, weelbot_center(wb))
 			}
+			hit^ = rawptr(&wb)
 			return true
 		}
 	}
@@ -1316,14 +1376,15 @@ bullet_hits_weelbot :: proc(p: ^Player, b: Bullet, weelbots: []Weelbot) -> bool 
 // Test a bullet against the boss, if one is in play. A phase-2 killing blow sheds
 // a heap of Hol; phase-1 "death" just rolls her into the next phase (no payout).
 @(private = "file")
-bullet_hits_boss :: proc(p: ^Player, b: Bullet, boss: ^Boss) -> bool {
-	if !boss_is_engaged(boss) || !boss.active {
+bullet_hits_boss :: proc(p: ^Player, b: ^Bullet, boss: ^Boss, hit: ^rawptr) -> bool {
+	if !boss_is_engaged(boss) || !boss.active || rawptr(boss) == b.last_hit {
 		return false
 	}
 	if rl.CheckCollisionPointRec(b.pos, boss.box) {
 		if boss_damage(boss, bullet_damage(p, b.pos)) {
 			spawn_boss_bounty(p, boss_center(boss^))
 		}
+		hit^ = rawptr(boss)
 		return true
 	}
 	return false
@@ -1332,15 +1393,16 @@ bullet_hits_boss :: proc(p: ^Player, b: Bullet, boss: ^Boss) -> bool {
 // Test a bullet against every live insect, damaging the first one it strikes.
 // A killing blow sheds Hol motes at the corpse.
 @(private = "file")
-bullet_hits_insect :: proc(p: ^Player, b: Bullet, insects: []Insect) -> bool {
+bullet_hits_insect :: proc(p: ^Player, b: ^Bullet, insects: []Insect, hit: ^rawptr) -> bool {
 	for &it in insects {
-		if !it.active {
+		if !it.active || rawptr(&it) == b.last_hit {
 			continue
 		}
 		if rl.CheckCollisionPointRec(b.pos, it.box) {
 			if insect_damage(&it, bullet_damage(p, b.pos)) {
 				spawn_hol_orbs(p, insect_center(it))
 			}
+			hit^ = rawptr(&it)
 			return true
 		}
 	}

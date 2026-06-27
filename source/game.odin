@@ -64,8 +64,8 @@ Game :: struct {
 	// Available" prompt flashes in the HUD; pressing the prompt button freezes the
 	// world while the player picks one of `upgrade_n` offered upgrades.
 	choosing_upgrade:    bool,
-	upgrade_offered:     bool, // the milestone has been consumed (offer happens once)
-	upgrade_available:   bool, // crossed the milestone, waiting for the player to claim
+	upgrade_milestone:   int, // index of the next Hol milestone the player can cross
+	upgrades_pending:    int, // milestones crossed but not yet claimed
 	upgrade_choices:     [MAX_UPGRADE_CHOICES]Upgrade,
 	upgrade_n:           int, // number of valid entries in upgrade_choices
 	upgrade_sel:         int, // highlighted choice index
@@ -194,11 +194,12 @@ update :: proc() {
 		update_world(dt)
 		// Crossing the milestone arms the flashing HUD prompt rather than yanking the
 		// player straight into the menu; they open it on their own with the prompt key.
-		if !g.upgrade_offered && g.player.hol >= UPGRADE_MILESTONE {
-			g.upgrade_offered = true
-			g.upgrade_available = true
+		milestones := UPGRADE_MILESTONES
+		if g.upgrade_milestone < len(milestones) && g.player.hol >= milestones[g.upgrade_milestone] {
+			g.upgrade_milestone += 1
+			g.upgrades_pending += 1
 		}
-		if g.upgrade_available && input_upgrade_pressed() {
+		if g.upgrades_pending > 0 && input_upgrade_pressed() {
 			upgrade_choice_open()
 		}
 	}
@@ -232,7 +233,7 @@ update :: proc() {
 	if boss_is_engaged(&g.boss) {
 		draw_boss_hud()
 	}
-	if g.upgrade_available && !g.choosing_upgrade && !g.game_over {
+	if g.upgrades_pending > 0 && !g.choosing_upgrade && !g.game_over {
 		draw_upgrade_prompt()
 	}
 	if g.choosing_upgrade {
@@ -314,21 +315,16 @@ update_world :: proc(dt: f32) {
 	}
 }
 
-// Restore the player and the whole hellbot pack to their level-start state.
+// Death ends the run. There is no checkpoint or in-place revive: restarting begins
+// a brand-new run from the first level with a clean slate -- no banked Hol, no
+// earned upgrades, and the milestone offers re-armed. Progress wiped before the
+// reload so player_reset recomputes health/aura from the now-empty upgrade set.
 restart_game :: proc() {
-	player_reset(&g.player)
-	hellbots_reset(g.hellbots, g.tilemap.hellbot_spawns)
-	weelbots_reset(g.weelbots, g.tilemap.weelbot_spawns)
-	// Rebuild the insect set from the map's spawns so any flybots Levera summoned are
-	// cleared (the boss room has no insect spawns of its own).
-	delete(g.insects)
-	g.insects = insects_spawn(g.tilemap.insect_spawns)
-	g.game_over = false
-	// Restore the arena gate, re-arm the trigger, and retire the boss (all no-ops
-	// outside the boss room).
-	g.boss_fight_active = false
-	tilemap_set_layer_hidden(&g.tilemap, "boss_gate", false)
-	boss_deactivate(&g.boss)
+	g.player.hol = 0
+	g.player.upgrades = {}
+	g.upgrade_milestone = 0
+	g.upgrades_pending = 0
+	load_level("level1")
 }
 
 // Player health and aura bars, pinned to the top-left under the FPS counter.

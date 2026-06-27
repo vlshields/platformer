@@ -18,6 +18,7 @@ Upgrade :: enum {
 	Poison_Cocktail,
 	Mission_Critical,
 	Extra_Aura,
+	Bounce_Around,
 }
 
 // Display copy for one upgrade. `desc` is drawn with raylib's multiline DrawText,
@@ -52,10 +53,15 @@ upgrade_info := [Upgrade]Upgrade_Info {
 		name = "EXTRA AURA",
 		desc = "+10 aura to\nyour shield.",
 	},
+	.Bounce_Around =  {
+		name = "BOUNCE AROUND",
+		desc = "Your primary attack\nprojectiles ricochet\nto the nearest enemy\nin view, up to two\ntimes.",
+	},
 }
 
-// Total Hol earned at which the first (and, for now, only) upgrade is offered.
-UPGRADE_MILESTONE :: 40
+// Total Hol earned at which an upgrade is offered. Each threshold the player's
+// banked Hol crosses arms one offer; past the last one, no more are granted.
+UPGRADE_MILESTONES :: [?]int{40, 100}
 
 MAX_UPGRADE_CHOICES :: 3
 
@@ -70,7 +76,7 @@ UPGRADE_CARD_GAP :: 28
 // Freezes the world (see update()) until a pick is made. With nothing left to offer,
 // the prompt is simply dismissed without a screen.
 upgrade_choice_open :: proc() {
-	g.upgrade_available = false
+	g.upgrades_pending -= 1
 
 	pool: [len(Upgrade)]Upgrade
 	pool_n := 0
