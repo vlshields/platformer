@@ -269,7 +269,7 @@ update_world :: proc(dt: f32) {
 
 	player_pos := player_center(g.player)
 	for &hb in g.hellbots {
-		hellbot_update(&hb, player_pos, g.tilemap, dt)
+		hellbot_update(&hb, player_pos, g.tilemap, g.camera, dt)
 	}
 	for &wb in g.weelbots {
 		weelbot_update(&wb, player_pos, g.tilemap, g.camera, dt)

@@ -204,7 +204,7 @@ hellbot_damage :: proc(hb: ^Hellbot, amount: int) -> (killed: bool) {
 	return killed
 }
 
-hellbot_update :: proc(hb: ^Hellbot, target: rl.Vector2, tm: Tilemap, dt: f32) {
+hellbot_update :: proc(hb: ^Hellbot, target: rl.Vector2, tm: Tilemap, cam: rl.Camera2D, dt: f32) {
 	if !hb.active {
 		return
 	}
@@ -243,8 +243,14 @@ hellbot_update :: proc(hb: ^Hellbot, target: rl.Vector2, tm: Tilemap, dt: f32) {
 	to_target := target - center
 	dist_sq := to_target.x * to_target.x + to_target.y * to_target.y
 
+	// Aggro requires both line-of-sight range and that the bot is actually on screen:
+	// a bot lurking offscreen stays dormant, so it won't pivot to face and march at a
+	// player it can't yet see. Aggro is sticky, so once awake it keeps pursuing even
+	// if it later walks offscreen.
 	if !hb.aggro && dist_sq <= HELLBOT_SIGHT_RANGE * HELLBOT_SIGHT_RANGE {
-		hb.aggro = true
+		if rl.CheckCollisionRecs(hb.box, camera_view_bounds(cam)) {
+			hb.aggro = true
+		}
 	}
 
 	attacking := hb.attack_timer > 0

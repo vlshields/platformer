@@ -242,6 +242,17 @@ insect_update :: proc(it: ^Insect, target: rl.Vector2, tm: Tilemap, cam: rl.Came
 	}
 	hover.y += bob
 
+	// Keep the hover point on screen: if the player hugs a screen edge the raw
+	// hover point (offset above the player and scattered) can land outside the
+	// view, which would send the insect flying off to perch where the player
+	// can't see it. Clamp it into the camera bounds, leaving a half-box margin
+	// so the whole sprite stays visible.
+	view := camera_view_bounds(cam)
+	half_w := it.box.width / 2
+	half_h := it.box.height / 2
+	hover.x = clamp(hover.x, view.x + half_w, view.x + view.width - half_w)
+	hover.y = clamp(hover.y, view.y + half_h, view.y + view.height - half_h)
+
 	to_hover := hover - center
 	gap := math.sqrt(to_hover.x * to_hover.x + to_hover.y * to_hover.y)
 	desired_vel := rl.Vector2{}
