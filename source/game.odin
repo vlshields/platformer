@@ -71,6 +71,7 @@ Game :: struct {
 	upgrade_sel:         int, // highlighted choice index
 	upgrade_prompt_pad:  rl.Texture2D, // "back" button glyph shown for gamepad
 	upgrade_prompt_kb:   rl.Texture2D, // "Q" key glyph shown for keyboard/mouse
+	music:               rl.Music, // looping gameplay theme, pumped every frame
 }
 
 g: Game
@@ -88,6 +89,13 @@ init :: proc() {
 	rl.ToggleFullscreen()
 
 	rl.HideCursor() // the aiming aid replaces the cursor as the mouse's aim indicator
+
+	// Audio: start the device and kick off the looping gameplay theme. The stream is
+	// advanced once per frame in update() via rl.UpdateMusicStream.
+	rl.InitAudioDevice()
+	g.music = rl.LoadMusicStream("assets/audio/soundtrack/theme01.ogg")
+	g.music.looping = true
+	rl.PlayMusicStream(g.music)
 
 	input_init()
 
@@ -178,6 +186,10 @@ boss_summon_flybots :: proc() {
 
 update :: proc() {
 	dt := rl.GetFrameTime()
+
+	// Keep the looping theme fed; this must run every frame regardless of pause state
+	// or the stream stalls.
+	rl.UpdateMusicStream(g.music)
 
 	// Resolve which device is driving before anything reads input this frame.
 	input_begin_frame()
@@ -559,6 +571,8 @@ shutdown :: proc() {
 	rl.UnloadTexture(g.upgrade_prompt_pad)
 	rl.UnloadTexture(g.upgrade_prompt_kb)
 	tilemap_destroy(&g.tilemap)
+	rl.UnloadMusicStream(g.music)
+	rl.CloseAudioDevice()
 	rl.CloseWindow()
 }
 
