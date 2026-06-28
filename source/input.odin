@@ -20,10 +20,10 @@ import rl "vendor:raylib"
 GAMEPAD_ID :: 0
 
 // Below this, a stick reading is treated as centered (noise/rest drift). The
-// movement and aim sticks get different floors: aim wants a firmer push so the
-// rifle doesn't twitch toward resting drift.
+// movement stick uses a fixed per-axis floor; the aim stick uses a *radial* dead
+// zone (see input_aim_point) whose size is player-adjustable via
+// `settings.aim_deadzone`, so the rifle doesn't twitch toward resting drift.
 MOVE_DEADZONE :: 0.20
-AIM_DEADZONE :: 0.30
 // Analog triggers read 0..1; past this they count as a digital press.
 TRIGGER_THRESHOLD :: 0.5
 // How far out along the right stick we project the aim point. Only the direction
@@ -140,6 +140,12 @@ input_upgrade_pressed :: proc() -> bool {
 	return rl.IsGamepadButtonPressed(GAMEPAD_ID, .MIDDLE_LEFT)
 }
 
+// Pause toggle edge for live play: Escape, or the gamepad's start button. The same
+// press resumes from the pause menu (input_menu_back also covers Escape/B there).
+input_pause_pressed :: proc() -> bool {
+	return rl.IsKeyPressed(.ESCAPE) || rl.IsGamepadButtonPressed(GAMEPAD_ID, .MIDDLE_RIGHT)
+}
+
 // --- menu navigation (used by the upgrade choice screen) ---------------------
 
 // Horizontal menu step this frame: -1 (left) or +1 (right) on a fresh press of the
@@ -183,19 +189,69 @@ input_menu_index :: proc() -> int {
 	return 0
 }
 
+// Vertical menu step this frame: -1 (up) or +1 (down) on a fresh press of the
+// arrow/WS keys or the D-pad, else 0. Edge-detected so the highlight moves one row
+// per tap. Used by the main menu and options list.
+input_menu_nav_v :: proc() -> int {
+	if rl.IsKeyPressed(.UP) ||
+	   rl.IsKeyPressed(.W) ||
+	   rl.IsGamepadButtonPressed(GAMEPAD_ID, .LEFT_FACE_UP) {
+		return -1
+	}
+	if rl.IsKeyPressed(.DOWN) ||
+	   rl.IsKeyPressed(.S) ||
+	   rl.IsGamepadButtonPressed(GAMEPAD_ID, .LEFT_FACE_DOWN) {
+		return 1
+	}
+	return 0
+}
+
+// Analog adjust intent for a slider in [-1, 1]: held left/right keys or D-pad give
+// full tilt, else the left stick eases it. Held (not edge-detected) so dragging a
+// slider with the stick is smooth; the caller scales by dt.
+input_menu_adjust :: proc() -> f32 {
+	dir: f32 = 0
+	if rl.IsKeyDown(.LEFT) || rl.IsKeyDown(.A) || rl.IsGamepadButtonDown(GAMEPAD_ID, .LEFT_FACE_LEFT) {
+		dir -= 1
+	}
+	if rl.IsKeyDown(.RIGHT) || rl.IsKeyDown(.D) || rl.IsGamepadButtonDown(GAMEPAD_ID, .LEFT_FACE_RIGHT) {
+		dir += 1
+	}
+	if dir != 0 {
+		return dir
+	}
+	return apply_deadzone(rl.GetGamepadAxisMovement(GAMEPAD_ID, .LEFT_X), MOVE_DEADZONE)
+}
+
+// Back/cancel edge for a menu: Escape, or the gamepad's right face button (B /
+// circle). Escape no longer closes the window (see SetExitKey in init), so it's
+// free to mean "back" here.
+input_menu_back :: proc() -> bool {
+	return rl.IsKeyPressed(.ESCAPE) || rl.IsGamepadButtonPressed(GAMEPAD_ID, .RIGHT_FACE_RIGHT)
+}
+
 // World point the rifle should aim at, plus whether there's fresh aim input to
 // apply. On mouse this is always the cursor (ok = true). On gamepad it's a point
 // projected along the right stick -- but only when the stick is pushed past its
 // deadzone; a centered stick returns ok = false so the caller holds the last aim
 // angle instead of snapping the rifle to some default.
+//
+// The dead zone here is RADIAL: we test the stick vector's magnitude and, past it,
+// keep the raw direction. Dead-zoning each axis on its own (the old behavior) warps
+// the angle -- it zeroes the smaller component, snapping aim to horizontal/vertical
+// and bending diagonals toward the dominant axis. Radial keeps "the rifle points
+// exactly where the thumb points," with a clean circular dead spot in the middle.
 input_aim_point :: proc(pivot: rl.Vector2, camera: rl.Camera2D) -> (point: rl.Vector2, ok: bool) {
 	if input.device == .Gamepad {
-		rx := apply_deadzone(rl.GetGamepadAxisMovement(GAMEPAD_ID, .RIGHT_X), AIM_DEADZONE)
-		ry := apply_deadzone(rl.GetGamepadAxisMovement(GAMEPAD_ID, .RIGHT_Y), AIM_DEADZONE)
-		if rx == 0 && ry == 0 {
+		v := rl.Vector2 {
+			rl.GetGamepadAxisMovement(GAMEPAD_ID, .RIGHT_X),
+			rl.GetGamepadAxisMovement(GAMEPAD_ID, .RIGHT_Y),
+		}
+		dz := settings.aim_deadzone
+		if v.x * v.x + v.y * v.y < dz * dz { 	// inside the radius: centered
 			return {}, false
 		}
-		return pivot + rl.Vector2{rx, ry} * AIM_PROJECT_DIST, true
+		return pivot + v * AIM_PROJECT_DIST, true
 	}
 	return rl.GetScreenToWorld2D(rl.GetMousePosition(), camera), true
 }
@@ -223,10 +279,12 @@ gamepad_input_active :: proc() -> bool {
 	if !rl.IsGamepadAvailable(GAMEPAD_ID) {
 		return false
 	}
+	rx := rl.GetGamepadAxisMovement(GAMEPAD_ID, .RIGHT_X)
+	ry := rl.GetGamepadAxisMovement(GAMEPAD_ID, .RIGHT_Y)
+	dz := settings.aim_deadzone
 	if abs(rl.GetGamepadAxisMovement(GAMEPAD_ID, .LEFT_X)) > MOVE_DEADZONE ||
 	   abs(rl.GetGamepadAxisMovement(GAMEPAD_ID, .LEFT_Y)) > MOVE_DEADZONE ||
-	   abs(rl.GetGamepadAxisMovement(GAMEPAD_ID, .RIGHT_X)) > AIM_DEADZONE ||
-	   abs(rl.GetGamepadAxisMovement(GAMEPAD_ID, .RIGHT_Y)) > AIM_DEADZONE {
+	   rx * rx + ry * ry > dz * dz {
 		return true
 	}
 	if rl.GetGamepadAxisMovement(GAMEPAD_ID, .LEFT_TRIGGER) > TRIGGER_THRESHOLD ||
@@ -261,12 +319,15 @@ mouse_kb_input_active :: proc() -> bool {
 		rl.IsKeyDown(.D) ||
 		rl.IsKeyDown(.SPACE) ||
 		rl.IsKeyDown(.UP) ||
+		rl.IsKeyDown(.DOWN) ||
 		rl.IsKeyDown(.W) ||
+		rl.IsKeyDown(.S) ||
 		rl.IsKeyDown(.LEFT_SHIFT) ||
 		rl.IsKeyDown(.RIGHT_SHIFT) ||
 		rl.IsKeyDown(.R) ||
 		rl.IsKeyDown(.Q) ||
-		rl.IsKeyDown(.ENTER) \
+		rl.IsKeyDown(.ENTER) ||
+		rl.IsKeyDown(.ESCAPE) \
 	)
 }
 

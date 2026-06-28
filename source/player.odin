@@ -180,6 +180,10 @@ RIFLE_BARREL_LEN :: 12
 // Aim arc, measured from straight-forward. Total sweep is 2*AIM_LIMIT, kept
 // just under 180 degrees so the gun never spins all the way around.
 AIM_LIMIT :: 85.0
+// How far off the vertical the aim must lean before it commits to a left/right
+// facing. Expressed as |horizontal| / |vertical|: tan(10deg) ~= 0.176, so within a
+// ~10deg cone of straight up/down a tiny horizontal wobble won't mirror the body.
+FACING_FLIP_TAN :: 0.176
 
 MAX_BULLETS :: 64
 BULLET_SPEED :: 460.0
@@ -717,14 +721,16 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 
 	pivot := player_rifle_pivot(p^)
 	if aim, ok := input_aim_point(pivot, camera); ok {
-		// Which way the aim points horizontally. A dead-center column (aiming
-		// straight up/down -- on the gamepad the stick's X is deadzoned to 0 there)
-		// leaves facing unchanged so the body doesn't jitter at the vertical.
+		// Which way the aim points horizontally. Near straight up/down the
+		// horizontal lean is tiny, so a hair of stick drift (or a cursor sitting
+		// almost above the pivot) could flip the whole body back and forth. Only
+		// commit to a facing once the aim is clearly off the vertical (outside the
+		// FACING_FLIP_TAN cone); inside it, hold the current facing.
 		want_left := p.facing_left
-		if aim.x < pivot.x {
-			want_left = true
-		} else if aim.x > pivot.x {
-			want_left = false
+		dx := aim.x - pivot.x
+		dy := aim.y - pivot.y
+		if abs(dx) > abs(dy) * FACING_FLIP_TAN {
+			want_left = dx < 0
 		}
 
 		// Turn the body to face the aim so the rifle stays in its forward arc and

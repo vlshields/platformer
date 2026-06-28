@@ -34,6 +34,20 @@ sound_init :: proc() {
 	sfx.flybot_aggro = rl.LoadSound("assets/audio/sfx/enemy_flybots_agroed.wav")
 }
 
+// Set the playback volume (0..1) on every one-shot clip. Driven by the SFX slider
+// in the options menu; the master volume scales these further at the mixer.
+sound_set_volume :: proc(v: f32) {
+	rl.SetSoundVolume(sfx.player_jump, v)
+	rl.SetSoundVolume(sfx.player_fire, v)
+	rl.SetSoundVolume(sfx.player_dash, v)
+	rl.SetSoundVolume(sfx.player_deflect, v)
+	rl.SetSoundVolume(sfx.player_special, v)
+	rl.SetSoundVolume(sfx.player_poison, v)
+	rl.SetSoundVolume(sfx.player_flash, v)
+	rl.SetSoundVolume(sfx.enemy_dies, v)
+	rl.SetSoundVolume(sfx.flybot_aggro, v)
+}
+
 sound_shutdown :: proc() {
 	rl.UnloadSound(sfx.player_jump)
 	rl.UnloadSound(sfx.player_fire)

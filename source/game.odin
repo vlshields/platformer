@@ -43,8 +43,26 @@ void main() {
 `
 }
 
+// Which top-level screen is active. The world only simulates and draws on
+// .Playing; the others are front-end menus (see menu.odin). Main_Menu is the zero
+// value so the game boots to the title.
+Game_Screen :: enum {
+	Main_Menu,
+	Controls,
+	Options,
+	Playing,
+}
+
 Game :: struct {
 	run:              bool,
+	screen:           Game_Screen,
+	menu_sel:         int, // highlighted item on the main menu
+	pause_sel:        int, // highlighted item on the pause overlay
+	paused:           bool, // pause overlay is up over a frozen Playing world
+	menu_return_screen: Game_Screen, // where Controls/Options back out to (title vs. pause)
+	options_sel:      int, // highlighted row on the options screen
+	control_rows:     []Control_Row, // input-glyph table for the controls screen
+	menu_prompts:     Menu_Prompts, // device-specific glyphs shown in menu hint lines
 	game_over:        bool,
 	tilemap:          Tilemap,
 	player:           Player,
@@ -89,6 +107,7 @@ init :: proc() {
 	rl.ToggleFullscreen()
 
 	rl.HideCursor() // the aiming aid replaces the cursor as the mouse's aim indicator
+	rl.SetExitKey(rl.KeyboardKey(0)) // free up Escape for menu "back"; the window closes via its button
 
 	// Audio: start the device and kick off the looping gameplay theme. The stream is
 	// advanced once per frame in update() via rl.UpdateMusicStream.
@@ -98,6 +117,8 @@ init :: proc() {
 	rl.PlayMusicStream(g.music)
 	sound_init() // one-shot sfx; safe now that the audio device is up
 
+	settings_init()
+	settings_apply_audio() // honor the starting volumes now that the device + clips are up
 	input_init()
 
 	g.poison_shader = rl.LoadShaderFromMemory(nil, strings.clone_to_cstring(POISON_FS, context.temp_allocator))
@@ -127,6 +148,9 @@ init :: proc() {
 		"assets/sprites/input_prompts/Gamepad/xbox_button_back_icon_outline.png",
 	)
 	g.upgrade_prompt_kb = rl.LoadTexture("assets/sprites/input_prompts/keyboard_and_mouse/keyboard_q.png")
+
+	g.control_rows = controls_load()
+	g.menu_prompts = menu_prompts_load()
 
 	g.camera = {
 		zoom = CAMERA_ZOOM,
@@ -188,13 +212,44 @@ boss_summon_flybots :: proc() {
 update :: proc() {
 	dt := rl.GetFrameTime()
 
-	// Keep the looping theme fed; this must run every frame regardless of pause state
-	// or the stream stalls.
+	// Keep the looping theme fed; this must run every frame regardless of screen or
+	// pause state or the stream stalls.
 	rl.UpdateMusicStream(g.music)
 
 	// Resolve which device is driving before anything reads input this frame.
 	input_begin_frame()
 
+	switch g.screen {
+	case .Main_Menu:
+		main_menu_update()
+	case .Controls:
+		controls_update()
+	case .Options:
+		options_update(dt)
+	case .Playing:
+		playing_update(dt)
+	}
+
+	rl.BeginDrawing()
+	rl.ClearBackground({40, 50, 70, 255})
+	switch g.screen {
+	case .Main_Menu:
+		main_menu_draw()
+	case .Controls:
+		controls_draw()
+	case .Options:
+		options_draw()
+	case .Playing:
+		playing_draw()
+	}
+	rl.EndDrawing()
+
+	free_all(context.temp_allocator)
+}
+
+// One frame of the live game: world simulation (unless frozen for a menu/death),
+// milestone bookkeeping, and the camera follow.
+playing_update :: proc(dt: f32) {
 	// The world freezes for the upgrade choice and the game-over screen; otherwise
 	// it advances, and crossing the Hol milestone opens the (one-time) upgrade offer.
 	if g.choosing_upgrade {
@@ -203,7 +258,17 @@ update :: proc() {
 		if input_restart_pressed() {
 			restart_game()
 		}
+	} else if g.paused {
+		pause_menu_update()
 	} else {
+		// Esc / Start freezes the world and raises the pause overlay; the world stays
+		// drawn underneath so it reads as an in-place pause, not a screen change.
+		if input_pause_pressed() {
+			g.paused = true
+			g.pause_sel = 0
+			update_camera()
+			return
+		}
 		update_world(dt)
 		// Crossing the milestone arms the flashing HUD prompt rather than yanking the
 		// player straight into the menu; they open it on their own with the prompt key.
@@ -218,10 +283,11 @@ update :: proc() {
 	}
 
 	update_camera()
+}
 
-	rl.BeginDrawing()
-	rl.ClearBackground({40, 50, 70, 255})
-
+// Draw the live game: world through the camera, then the screen-space HUD and any
+// overlays (upgrade prompt/choice, game over, cursor).
+playing_draw :: proc() {
 	// Parallax backdrop sits behind the world, drawn in screen space before the
 	// camera transform (a no-op for maps without a sheet).
 	parallax_draw(g.tilemap, g.camera)
@@ -253,13 +319,12 @@ update :: proc() {
 		upgrade_choice_draw()
 	} else if g.game_over {
 		draw_game_over()
+	} else if g.paused {
+		pause_menu_draw()
 	} else {
 		draw_cursor()
 	}
 	rl.DrawFPS(10, 10)
-	rl.EndDrawing()
-
-	free_all(context.temp_allocator)
 }
 
 // Advance one frame of simulation: player, enemies, and the combat between them.
@@ -571,6 +636,8 @@ shutdown :: proc() {
 	rl.UnloadShader(g.poison_shader)
 	rl.UnloadTexture(g.upgrade_prompt_pad)
 	rl.UnloadTexture(g.upgrade_prompt_kb)
+	controls_destroy(g.control_rows)
+	menu_prompts_destroy(g.menu_prompts)
 	tilemap_destroy(&g.tilemap)
 	rl.UnloadMusicStream(g.music)
 	sound_shutdown()
