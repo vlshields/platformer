@@ -90,6 +90,7 @@ Game :: struct {
 	upgrade_prompt_pad:  rl.Texture2D, // "back" button glyph shown for gamepad
 	upgrade_prompt_kb:   rl.Texture2D, // "Q" key glyph shown for keyboard/mouse
 	music:               rl.Music, // looping gameplay theme, pumped every frame
+	tutorial:            Tutorial, // first-run input prompts shown over level 1
 }
 
 g: Game
@@ -152,6 +153,10 @@ init :: proc() {
 	g.control_rows = controls_load()
 	g.menu_prompts = menu_prompts_load()
 
+	// The opening level-1 world starts the input tutorial; leaving level 1 ends it.
+	g.tutorial.glyphs = tutorial_glyphs_load()
+	tutorial_start()
+
 	g.camera = {
 		zoom = CAMERA_ZOOM,
 	}
@@ -183,6 +188,7 @@ load_level :: proc(name: string) {
 	g.game_over = false
 	g.boss_fight_active = false // fresh tilemap restores the gate; the room re-arms
 	boss_deactivate(&g.boss)
+	tutorial_end() // the tutorial lives only on the opening level; progressing clears it
 }
 
 // Begin the bossroom1 fight: drop the stepping-stone gate behind the player so they
@@ -322,6 +328,7 @@ playing_draw :: proc() {
 	} else if g.paused {
 		pause_menu_draw()
 	} else {
+		tutorial_draw() // first-run input prompts, only over the live (unpaused) world
 		draw_cursor()
 	}
 	rl.DrawFPS(10, 10)
@@ -638,6 +645,7 @@ shutdown :: proc() {
 	rl.UnloadTexture(g.upgrade_prompt_kb)
 	controls_destroy(g.control_rows)
 	menu_prompts_destroy(g.menu_prompts)
+	tutorial_glyphs_destroy(g.tutorial.glyphs)
 	tilemap_destroy(&g.tilemap)
 	rl.UnloadMusicStream(g.music)
 	sound_shutdown()

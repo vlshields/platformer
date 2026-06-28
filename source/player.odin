@@ -502,11 +502,15 @@ player_update :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []
 	jump_pressed := input_jump_pressed()
 	jumped := false
 	if jump_pressed && p.jumps_left > 0 && !dashing {
+		air_jump := !p.on_ground // a jump taken while already airborne is the double jump
 		rl.PlaySound(sfx.player_jump)
 		p.vel.y = -JUMP_SPEED
 		p.jumps_left -= 1
 		p.on_ground = false
 		jumped = true
+		if air_jump {
+			tutorial_notify_double_jump()
+		}
 	}
 
 	// --- physics ---
@@ -565,6 +569,7 @@ player_update_dash :: proc(p: ^Player, dir, dt: f32) -> bool {
 		p.dash_cooldown = DASH_COOLDOWN
 		p.invuln_timer = DASH_DURATION // i-frames last exactly as long as the dash
 		p.afterimage_t = 0 // drop the first echo immediately
+		tutorial_notify_dash()
 	}
 
 	return p.dash_timer > 0
@@ -767,6 +772,7 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 		player_fire(p)
 		rl.PlaySound(sfx.player_fire)
 		p.fire_timer = FIRE_COOLDOWN
+		tutorial_notify_fire()
 	}
 
 	// The special fires on press from a limited stock, in air or on ground. An
@@ -785,6 +791,7 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 			rl.PlaySound(sfx.player_special)
 		}
 		p.fireballs_left -= 1
+		tutorial_notify_special()
 	}
 
 	// Fade the flashbang's white screen-flash (drawn by the HUD layer in game.odin).
