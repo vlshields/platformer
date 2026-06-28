@@ -498,6 +498,7 @@ player_update :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []
 	jump_pressed := input_jump_pressed()
 	jumped := false
 	if jump_pressed && p.jumps_left > 0 && !dashing {
+		rl.PlaySound(sfx.player_jump)
 		p.vel.y = -JUMP_SPEED
 		p.jumps_left -= 1
 		p.on_ground = false
@@ -555,6 +556,7 @@ player_update_dash :: proc(p: ^Player, dir, dt: f32) -> bool {
 	if dash_pressed && can_dash {
 		// dir is analog, so snap to a unit direction for the fixed-speed burst.
 		p.dash_dir = dir != 0 ? math.sign(dir) : (p.facing_left ? -1 : 1)
+		rl.PlaySound(sfx.player_dash)
 		p.dash_timer = DASH_DURATION
 		p.dash_cooldown = DASH_COOLDOWN
 		p.invuln_timer = DASH_DURATION // i-frames last exactly as long as the dash
@@ -586,6 +588,7 @@ player_try_reflect :: proc(p: ^Player, b: ^Bullet) -> bool {
 	}
 	b.vel = -b.vel * REFLECT_SPEED_BOOST
 	b.reflected = true
+	rl.PlaySound(sfx.player_deflect)
 	return true
 }
 
@@ -756,6 +759,7 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 	// Shooting works anywhere -- standing, jumping, or falling.
 	if input_fire_down() && p.fire_timer <= 0 {
 		player_fire(p)
+		rl.PlaySound(sfx.player_fire)
 		p.fire_timer = FIRE_COOLDOWN
 	}
 
@@ -766,10 +770,13 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 		switch {
 		case p.upgrades[.Poison_Cocktail]:
 			player_fire_venom_bottle(p)
+			rl.PlaySound(sfx.player_poison)
 		case p.upgrades[.Flashbang]:
 			player_throw_flashbang(p, hellbots, weelbots, insects, camera)
+			rl.PlaySound(sfx.player_flash)
 		case:
 			player_fire_fireball(p)
+			rl.PlaySound(sfx.player_special)
 		}
 		p.fireballs_left -= 1
 	}

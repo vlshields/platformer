@@ -180,6 +180,7 @@ boss_damage :: proc(b: ^Boss, amount: int) -> (killed: bool) {
 		} else {
 			b.active = false
 			b.dying = true
+			rl.PlaySound(sfx.enemy_dies)
 			b.death_time = 0
 			b.vel = {}
 			killed = true

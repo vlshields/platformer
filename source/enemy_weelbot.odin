@@ -168,6 +168,7 @@ weelbot_damage :: proc(wb: ^Weelbot, amount: int) -> (killed: bool) {
 	if wb.hp <= 0 {
 		wb.hp = 0
 		wb.state = .Dead
+		rl.PlaySound(sfx.enemy_dies)
 		wb.anim_time = 0
 		wb.vel.x = 0
 		killed = true

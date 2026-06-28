@@ -196,6 +196,7 @@ hellbot_damage :: proc(hb: ^Hellbot, amount: int) -> (killed: bool) {
 	if hb.hp <= 0 {
 		hb.hp = 0
 		hb.state = .Dead
+		rl.PlaySound(sfx.enemy_dies)
 		hb.anim_time = 0
 		hb.attack_timer = 0 // a corpse's flame cone shouldn't keep burning
 		hb.vel.x = 0

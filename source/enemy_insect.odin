@@ -176,6 +176,7 @@ insect_damage :: proc(it: ^Insect, amount: int) -> (killed: bool) {
 		it.hp = 0
 		it.active = false
 		it.dying = true
+		rl.PlaySound(sfx.enemy_dies)
 		it.death_time = 0
 		it.vel = {}
 		killed = true
@@ -223,6 +224,7 @@ insect_update :: proc(it: ^Insect, target: rl.Vector2, tm: Tilemap, cam: rl.Came
 	if !it.aggro && dist_sq <= INSECT_SIGHT_RANGE * INSECT_SIGHT_RANGE {
 		if rl.CheckCollisionRecs(it.box, camera_view_bounds(cam)) {
 			it.aggro = true
+			rl.PlaySound(sfx.flybot_aggro)
 		}
 	}
 

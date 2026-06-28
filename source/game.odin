@@ -96,6 +96,7 @@ init :: proc() {
 	g.music = rl.LoadMusicStream("assets/audio/soundtrack/theme01.ogg")
 	g.music.looping = true
 	rl.PlayMusicStream(g.music)
+	sound_init() // one-shot sfx; safe now that the audio device is up
 
 	input_init()
 
@@ -572,6 +573,7 @@ shutdown :: proc() {
 	rl.UnloadTexture(g.upgrade_prompt_kb)
 	tilemap_destroy(&g.tilemap)
 	rl.UnloadMusicStream(g.music)
+	sound_shutdown()
 	rl.CloseAudioDevice()
 	rl.CloseWindow()
 }
