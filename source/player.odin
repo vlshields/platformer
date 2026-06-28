@@ -22,8 +22,8 @@ MAX_FALL_SPEED :: 600.0
 MAX_JUMPS :: 2 // ground jump + one air (double) jump
 LAND_MIN_SPEED :: 200.0 // impact speed below which we skip the landing recovery
 
-PLAYER_MAX_HP :: 75 // base ceiling; the Vitality upgrade raises it (see player_max_hp)
-VITALITY_HP_BONUS :: 25 // extra max HP granted by the Vitality upgrade
+PLAYER_MAX_HP :: 175 // base ceiling; the Vitality upgrade raises it (see player_max_hp)
+VITALITY_HP_BONUS :: 45 // extra max HP granted by the Vitality upgrade
 BULLET_DAMAGE :: 4 // each laser bolt's bite out of an enemy's health
 CRIT_CHANCE :: 3 // percent chance a Mission Critical bullet crits
 CRIT_MULTIPLIER :: 3 // a crit deals this many times the base bullet damage
@@ -44,7 +44,7 @@ AURA_BROKEN_DELAY :: 4.0 // seconds before a fully-broken aura recharges
 // Dash: a brief horizontal burst that grants invulnerability for its whole
 // duration, then locks out behind a cooldown. The dash is flat -- gravity is
 // suspended while it runs -- so it reads as a clean lunge in air or on ground.
-DASH_SPEED :: 410.0 // px/s, ~3.3x walk speed
+DASH_SPEED :: 510.0 // px/s, ~3.3x walk speed
 DASH_DURATION :: 0.26 // seconds the burst (and its i-frames) lasts
 DASH_COOLDOWN :: 0.7 // seconds before another dash is allowed
 

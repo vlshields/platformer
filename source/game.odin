@@ -181,7 +181,11 @@ load_level :: proc(name: string) {
 
 	g.tilemap = tm
 	g.player.spawn = tm.spawn
+	// HP carries over between rooms: a transition cleans up in-flight state but
+	// shouldn't heal the player. Stash it across the reset (which refills to max).
+	carried_hp := g.player.hp
 	player_reset(&g.player)
+	g.player.hp = carried_hp
 	g.hellbots = hellbots_spawn(tm.hellbot_spawns)
 	g.weelbots = weelbots_spawn(tm.weelbot_spawns)
 	g.insects = insects_spawn(tm.insect_spawns)
@@ -410,6 +414,8 @@ restart_game :: proc() {
 	g.upgrade_milestone = 0
 	g.upgrades_pending = 0
 	load_level("level1")
+	// load_level carries HP across room transitions; a fresh run starts at full.
+	g.player.hp = player_max_hp(g.player)
 }
 
 // Player health and aura bars, pinned to the top-left under the FPS counter.
