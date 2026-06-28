@@ -1344,6 +1344,14 @@ bullet_damage :: proc(p: ^Player, at: rl.Vector2) -> int {
 	return BULLET_DAMAGE
 }
 
+// "Status Quo": with the upgrade, a primary-attack hit lands double on any enemy
+// already suffering a status effect (flashbang stun or poison-cocktail DOT). The
+// crit roll happens first, so a crit on a statused enemy doubles on top of itself.
+@(private = "file")
+status_quo_damage :: proc(p: ^Player, base: int, statused: bool) -> int {
+	return p.upgrades[.Status_Quo] && statused ? base * 2 : base
+}
+
 // Park a "CRIT!" label at the impact point, reusing the first expired slot.
 @(private = "file")
 spawn_crit_label :: proc(p: ^Player, at: rl.Vector2) {
@@ -1364,7 +1372,8 @@ bullet_hits_hellbot :: proc(p: ^Player, b: ^Bullet, hellbots: []Hellbot, hit: ^r
 			continue
 		}
 		if rl.CheckCollisionPointRec(b.pos, hb.box) {
-			if hellbot_damage(&hb, bullet_damage(p, b.pos)) {
+			dmg := status_quo_damage(p, bullet_damage(p, b.pos), hb.stun > 0 || hb.poison_timer > 0)
+			if hellbot_damage(&hb, dmg) {
 				spawn_hol_orbs(p, hellbot_center(hb))
 			}
 			hit^ = rawptr(&hb)
@@ -1383,7 +1392,8 @@ bullet_hits_weelbot :: proc(p: ^Player, b: ^Bullet, weelbots: []Weelbot, hit: ^r
 			continue
 		}
 		if rl.CheckCollisionPointRec(b.pos, wb.box) {
-			if weelbot_damage(&wb, bullet_damage(p, b.pos)) {
+			dmg := status_quo_damage(p, bullet_damage(p, b.pos), wb.stun > 0 || wb.poison_timer > 0)
+			if weelbot_damage(&wb, dmg) {
 				spawn_hol_orbs(p, weelbot_center(wb))
 			}
 			hit^ = rawptr(&wb)
@@ -1401,7 +1411,8 @@ bullet_hits_boss :: proc(p: ^Player, b: ^Bullet, boss: ^Boss, hit: ^rawptr) -> b
 		return false
 	}
 	if rl.CheckCollisionPointRec(b.pos, boss.box) {
-		if boss_damage(boss, bullet_damage(p, b.pos)) {
+		dmg := status_quo_damage(p, bullet_damage(p, b.pos), boss.poison_timer > 0)
+		if boss_damage(boss, dmg) {
 			spawn_boss_bounty(p, boss_center(boss^))
 		}
 		hit^ = rawptr(boss)
@@ -1419,7 +1430,8 @@ bullet_hits_insect :: proc(p: ^Player, b: ^Bullet, insects: []Insect, hit: ^rawp
 			continue
 		}
 		if rl.CheckCollisionPointRec(b.pos, it.box) {
-			if insect_damage(&it, bullet_damage(p, b.pos)) {
+			dmg := status_quo_damage(p, bullet_damage(p, b.pos), it.stun > 0 || it.poison_timer > 0)
+			if insect_damage(&it, dmg) {
 				spawn_hol_orbs(p, insect_center(it))
 			}
 			hit^ = rawptr(&it)

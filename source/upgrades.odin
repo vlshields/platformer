@@ -19,6 +19,7 @@ Upgrade :: enum {
 	Mission_Critical,
 	Extra_Aura,
 	Bounce_Around,
+	Status_Quo,
 }
 
 // Display copy for one upgrade. `desc` is drawn with raylib's multiline DrawText,
@@ -56,6 +57,10 @@ upgrade_info := [Upgrade]Upgrade_Info {
 	.Bounce_Around =  {
 		name = "BOUNCE AROUND",
 		desc = "Your primary attack\nprojectiles ricochet\nto the nearest enemy\nin view, up to two\ntimes.",
+	},
+	.Status_Quo =  {
+		name = "STATUS QUO",
+		desc = "Your primary attack\ndeals double damage\nto enemies suffering\na status effect\n(stun or poison).",
 	},
 }
 
