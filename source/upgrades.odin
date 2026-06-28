@@ -61,7 +61,7 @@ upgrade_info := [Upgrade]Upgrade_Info {
 
 // Total Hol earned at which an upgrade is offered. Each threshold the player's
 // banked Hol crosses arms one offer; past the last one, no more are granted.
-UPGRADE_MILESTONES :: [?]int{40, 100}
+UPGRADE_MILESTONES :: [?]int{40, 100, 210}
 
 MAX_UPGRADE_CHOICES :: 3
 

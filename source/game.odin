@@ -503,28 +503,51 @@ draw_boss_hud :: proc() {
 draw_upgrade_prompt :: proc() {
 	tex := input.device == .Gamepad ? g.upgrade_prompt_pad : g.upgrade_prompt_kb
 
-	label: cstring = "Upgrade Available"
-	fsize: i32 = 20
+	label: cstring = "UPGRADE AVAILABLE"
+	fsize: i32 = 30
 	tw := rl.MeasureText(label, fsize)
 
-	icon: f32 = 28 // glyph drawn square, scaled to sit a touch taller than the text
-	gap: i32 = 6
-	margin: i32 = 12
-	total := i32(icon) + gap + tw
-	x := rl.GetScreenWidth() - margin - total
-	y: i32 = 12
+	icon: f32 = 42 // glyph drawn square, scaled to sit a touch taller than the text
+	gap: i32 = 10
+	pad: i32 = 14 // inner padding between the panel edge and its contents
+	margin: i32 = 14
+
+	content := i32(icon) + gap + tw
+	panel_w := content + pad * 2
+	panel_h := i32(icon) + pad * 2
+	px := rl.GetScreenWidth() - margin - panel_w
+	py: i32 = 14
 
 	// Smooth pulse between dim and full so the notice reads as "flashing" without a
-	// harsh on/off blink.
+	// harsh on/off blink. A slight breathing scale plus a glow halo makes it pop.
 	t := 0.5 + 0.5 * math.sin(f32(rl.GetTime()) * 6)
-	alpha := u8(110 + 145 * t)
-	tint := rl.Color{255, 255, 255, alpha}
-	text_color := rl.Color{255, 220, 120, alpha}
+	glow := u8(40 + 120 * t)
+	border_a := u8(140 + 115 * t)
 
+	// Soft outer glow halo so the panel reads even against busy backgrounds.
+	for i in 0 ..< 4 {
+		o := i32(i) * 3
+		rl.DrawRectangleRoundedLines(
+			{f32(px - o), f32(py - o), f32(panel_w + o * 2), f32(panel_h + o * 2)},
+			0.35, 8, rl.Color{255, 200, 90, glow / u8(i + 2)},
+		)
+	}
+
+	// Solid dark backing panel with a bright pulsing gold border.
+	panel := rl.Rectangle{f32(px), f32(py), f32(panel_w), f32(panel_h)}
+	rl.DrawRectangleRounded(panel, 0.35, 8, rl.Color{20, 20, 30, 235})
+	rl.DrawRectangleRoundedLinesEx(panel, 0.35, 8, 3, rl.Color{255, 210, 110, border_a})
+
+	tint := rl.Color{255, 255, 255, 255}
+	// Pulse only the text brightness so it stays fully legible at its dimmest.
+	text_color := rl.Color{255, u8(225 - 35 * (1 - t)), u8(150 - 60 * (1 - t)), 255}
+
+	ix := px + pad
+	iy := py + pad
 	src := rl.Rectangle{0, 0, f32(tex.width), f32(tex.height)}
-	dst := rl.Rectangle{f32(x), f32(y), icon, icon}
+	dst := rl.Rectangle{f32(ix), f32(iy), icon, icon}
 	rl.DrawTexturePro(tex, src, dst, {0, 0}, 0, tint)
-	rl.DrawText(label, x + i32(icon) + gap, y + (i32(icon) - fsize) / 2, fsize, text_color)
+	rl.DrawText(label, ix + i32(icon) + gap, iy + (i32(icon) - fsize) / 2, fsize, text_color)
 }
 
 // Replacement cursor for mouse/keyboard play. The OS cursor is hidden at init,
