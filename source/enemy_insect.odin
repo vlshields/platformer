@@ -4,33 +4,23 @@ import "core:math"
 import "core:strings"
 import rl "vendor:raylib"
 
-// The insect is an airborne harasser: it hovers above the player at mid-close
-// range and spits a venomous glob that bites on impact and then poisons over
-// time. Unlike the grounded bots it ignores gravity, steering freely toward a
-// hover point that tracks the player. Its venom is a real projectile, so it can
-// be dodged in flight, and the lingering poison is shrugged off entirely if the
-// player's aura shield is up when the glob lands (see player_hit_by_venom).
+// The flybot/insect's projectile deals flat dmg on impact and then applies a dot status curse (poison)
+// Player can only be poisoned if the shield is down.
 
 INSECT_FRAME :: 16
 INSECT_HITBOX_W :: 16
 INSECT_HITBOX_H :: 16
-INSECT_OFFSET_X :: 0 // hitbox is the whole frame
+INSECT_OFFSET_X :: 0 
 INSECT_OFFSET_Y :: 0
 
-// The flap sheet is an 8-frame wing-flap loop, played fast so the wings blur.
 INSECT_FLAP_FRAMES :: 8
 INSECT_FLAP_FPS :: 16.0
 
-// Death is a one-shot burst on its own sheet. Its frames are 32x32 -- double the
-// 16x16 body -- so the explosion can spill past the hitbox; we center the larger
-// frame on the box when drawing (see insect_draw_death).
+// center the larger frame on the box 
 INSECT_DEATH_FRAME :: 32
 INSECT_DEATH_FRAMES :: 10
 INSECT_DEATH_FPS :: 15.0
 INSECT_DEATH_OFFSET :: (INSECT_DEATH_FRAME - INSECT_FRAME) / 2 // 8px: centers 32 on 16
-
-// Flight: free movement, no gravity. It steers toward a hover point and eases in
-// as it arrives so it settles rather than overshooting.
 INSECT_SPEED :: 95.0 // peak flight speed, px/s
 INSECT_HOVER_HEIGHT :: 64.0 // how far above the player it tries to perch
 INSECT_ARRIVE_RADIUS :: 40.0 // within this of the hover point it slows to a hover
@@ -38,38 +28,25 @@ INSECT_STEER_DAMP :: 6.0 // higher == snappier course corrections
 INSECT_BOB_AMP :: 5.0 // hover bob amplitude, px
 INSECT_BOB_FREQ :: 3.0 // hover bob rate, rad/s
 
-// Per-insect scatter on the hover point so a swarm fans out around the player
-// instead of stacking on one spot -- this also varies each one's effective
-// attack distance, so they don't all open fire at the same range.
 INSECT_HOVER_SPREAD :: 70.0 // horizontal jitter of the hover point, +/- px
 INSECT_HOVER_HEIGHT_VARY :: 30.0 // vertical jitter of the hover point, +/- px
 
-// While engaged the insect weaves side-to-side like a real harrying bug rather
-// than parking dead-still. Each one gets a randomized phase and rate so the
-// swarm's weave never syncs up.
 INSECT_SWAY_AMP :: 22.0 // horizontal weave amplitude while attacking, px
 INSECT_SWAY_FREQ :: 2.2 // base weave rate, rad/s (jittered per insect)
 
-// Aggro is sticky once the player is both within sight range and on screen.
-// ATTACK_RANGE is how close (straight-line) the player must be before it spits.
 INSECT_SIGHT_RANGE :: 360.0
 INSECT_ATTACK_RANGE :: 190.0
 
-// Combat: fragile but persistent. A slow trigger keeps the poison from stacking
-// into a death sentence.
 INSECT_MAX_HP :: 12
 INSECT_ATTACK_COOLDOWN :: 1.8 // seconds between venom spits
 INSECT_FLASH_TIME :: 0.12 // seconds the white hit-flash takes to fade
 INSECT_MAX_VENOM :: 4 // in-flight globs per insect
 
-// Venom glob and the poison it inflicts. The impact bite is soaked by the aura
-// like any hit; the damage-over-time is the insect's signature and bypasses the
-// shield -- but only lands at all if the shield was down on impact.
 INSECT_VENOM_SPEED :: 240.0
-INSECT_VENOM_IMPACT_DAMAGE :: 10
+INSECT_VENOM_IMPACT_DAMAGE :: 3
 INSECT_VENOM_DOT_DAMAGE :: 1 // per tick
-INSECT_VENOM_DOT_INTERVAL :: 0.25 // seconds between poison ticks
-INSECT_VENOM_DOT_DURATION :: 1.5 // seconds the poison lingers (6 ticks)
+INSECT_VENOM_DOT_INTERVAL :: 0.4 // seconds between poison ticks
+INSECT_VENOM_DOT_DURATION :: 1.6 // seconds the poison lingers (6 ticks)
 
 // Venom palette: a sickly chartreuse, distinct from the bots' green laser fire.
 INSECT_VENOM_GLOW_COLOR :: rl.Color{170, 255, 70, 90}
@@ -161,11 +138,6 @@ insects_destroy :: proc(ins: []Insect, assets: ^Insect_Assets) {
 	delete(ins)
 }
 
-// Knock `amount` off this insect's health; crossing zero kills it. Death drops it
-// out of the fight (active = false) but starts a one-shot death burst (dying), and
-// leaves its in-flight globs to expire on their own so a kill doesn't blink away
-// venom already on the way.
-// Returns true on the killing blow so the caller can pay out the kill reward.
 insect_damage :: proc(it: ^Insect, amount: int) -> (killed: bool) {
 	if !it.active {
 		return false
@@ -185,8 +157,6 @@ insect_damage :: proc(it: ^Insect, amount: int) -> (killed: bool) {
 }
 
 insect_update :: proc(it: ^Insect, target: rl.Vector2, tm: Tilemap, cam: rl.Camera2D, dt: f32) {
-	// A dead insect is inactive, but plays its death burst out and its globs keep
-	// flying until they land or expire.
 	if !it.active {
 		if it.dying {
 			it.death_time += dt
@@ -228,11 +198,6 @@ insect_update :: proc(it: ^Insect, target: rl.Vector2, tm: Tilemap, cam: rl.Came
 		}
 	}
 
-	// Steer toward a hover point: above the player when aggroed, else above home.
-	// A bob on the Y keeps it visibly floating instead of locking dead-still.
-	// When aggroed the point is scattered by this insect's hover_offset (so a
-	// swarm fans out) and swept side-to-side by a per-insect weave (so it harries
-	// rather than parks).
 	bob := math.sin(it.bob_phase * INSECT_BOB_FREQ) * INSECT_BOB_AMP
 	hover := it.home
 	if it.aggro {

@@ -184,6 +184,12 @@ AIM_LIMIT :: 85.0
 // facing. Expressed as |horizontal| / |vertical|: tan(10deg) ~= 0.176, so within a
 // ~10deg cone of straight up/down a tiny horizontal wobble won't mirror the body.
 FACING_FLIP_TAN :: 0.176
+// Gamepad aim smoothing: how fast the held aim eases toward the stick direction,
+// per second (higher = snappier, lower = floatier). Easing instead of snapping
+// filters thumb jitter so a near-horizontal or near-vertical hold settles cleanly
+// instead of twitching, which makes aiming straight forward or up much easier.
+// Mouse aim stays 1:1 -- a lagging cursor would feel worse, not better.
+AIM_SMOOTH_RATE :: 18.0
 
 MAX_BULLETS :: 64
 BULLET_SPEED :: 460.0
@@ -757,7 +763,15 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 		forward: f32 = p.facing_left ? 180 : 0
 		desired := math.to_degrees(math.atan2(aim.y - pivot.y, aim.x - pivot.x))
 		delta := clamp(angle_norm(desired - forward), -AIM_LIMIT, AIM_LIMIT)
-		p.aim_vert = p.facing_left ? delta : -delta
+		target_vert := p.facing_left ? delta : -delta
+		// Ease toward the stick on a pad (jitter filter); track the cursor exactly on
+		// mouse. aim_vert is stored relative to forward, so it stays continuous across
+		// a facing flip and the lerp never has to cross the 180deg seam.
+		if input.device == .Gamepad {
+			p.aim_vert = math.lerp(p.aim_vert, target_vert, min(AIM_SMOOTH_RATE * dt, 1))
+		} else {
+			p.aim_vert = target_vert
+		}
 	}
 
 	// Re-derive the absolute aim angle from the held tilt and the *current* facing

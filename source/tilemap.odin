@@ -372,6 +372,20 @@ tile_coord :: proc(v, size: f32) -> int {
 	return int(math.floor(v / size))
 }
 
+// True if there's solid ground just ahead of `box`'s leading foot when walking in
+// `dir` (-1 left, +1 right). Ground enemies probe this before stepping so they
+// stop at a ledge instead of marching off the platform. The probe sits a couple of
+// pixels past the leading edge and just below the feet.
+tilemap_ground_ahead :: proc(tm: Tilemap, box: rl.Rectangle, dir: f32) -> bool {
+	if dir == 0 {
+		return true
+	}
+	edge_x := dir > 0 ? box.x + box.width : box.x
+	tx := tile_coord(edge_x + dir * 2, f32(tm.tile_w))
+	ty := tile_coord(box.y + box.height + 1, f32(tm.tile_h))
+	return tilemap_is_solid(tm, tx, ty)
+}
+
 tilemap_draw :: proc(tm: Tilemap) {
 	for layer in tm.layers {
 		if layer.hidden {

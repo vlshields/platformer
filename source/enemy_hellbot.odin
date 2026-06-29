@@ -274,6 +274,12 @@ hellbot_update :: proc(hb: ^Hellbot, target: rl.Vector2, tm: Tilemap, cam: rl.Ca
 		}
 	}
 
+	// Ledge-aware: a grounded bot won't step past the edge of its platform, so it
+	// holds at the brink instead of walking off to chase the player into a pit.
+	if move_dir != 0 && hb.on_ground && !tilemap_ground_ahead(tm, hb.box, move_dir) {
+		move_dir = 0
+	}
+
 	// Physics: gravity, then sweep the box against the tilemap.
 	hb.vel.x = move_dir * HELLBOT_MOVE_SPEED
 	hb.vel.y = min(hb.vel.y + HELLBOT_GRAVITY * dt, HELLBOT_MAX_FALL)

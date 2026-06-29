@@ -238,6 +238,12 @@ weelbot_update :: proc(wb: ^Weelbot, target: rl.Vector2, tm: Tilemap, cam: rl.Ca
 		}
 	}
 
+	// Ledge-aware: a grounded bot won't roll past the edge of its platform, so it
+	// holds at the brink instead of rolling off to chase the player into a pit.
+	if move_dir != 0 && wb.on_ground && !tilemap_ground_ahead(tm, wb.box, move_dir) {
+		move_dir = 0
+	}
+
 	// Physics: gravity, then sweep the box against the tilemap.
 	wb.vel.x = move_dir * WEELBOT_MOVE_SPEED
 	wb.vel.y = min(wb.vel.y + WEELBOT_GRAVITY * dt, WEELBOT_MAX_FALL)

@@ -142,11 +142,9 @@ upgrade_choice_update :: proc() {
 upgrade_choice_confirm :: proc() {
 	picked := g.upgrade_choices[g.upgrade_sel]
 	g.player.upgrades[picked] = true
-	// Vitality's bonus is granted as current HP too, so it heals the headroom it
-	// adds rather than just raising an unfilled ceiling.
-	if picked == .Vitality {
-		g.player.hp += VITALITY_HP_BONUS
-	}
+	// Picking an upgrade fully restores health, to its new ceiling -- so a Vitality
+	// pick heals the headroom it adds rather than leaving it unfilled.
+	g.player.hp = player_max_hp(g.player)
 	// Extra Aura's bonus is granted as current aura too, topping off the shield to
 	// its new, higher cap rather than leaving the added headroom empty.
 	if picked == .Extra_Aura {
