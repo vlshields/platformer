@@ -58,12 +58,18 @@ Game :: struct {
 	screen:           Game_Screen,
 	menu_sel:         int, // highlighted item on the main menu
 	pause_sel:        int, // highlighted item on the pause overlay
+	game_over_sel:    int, // highlighted item on the game-over screen
 	paused:           bool, // pause overlay is up over a frozen Playing world
 	menu_return_screen: Game_Screen, // where Controls/Options back out to (title vs. pause)
 	options_sel:      int, // highlighted row on the options screen
 	control_rows:     []Control_Row, // input-glyph table for the controls screen
 	menu_prompts:     Menu_Prompts, // device-specific glyphs shown in menu hint lines
 	game_over:        bool,
+	victory:          bool, // the final boss is down; the victory overlay is up over a frozen world
+	victory_sel:      int, // highlighted item on the victory overlay
+	enemies_killed:   int, // running kill tally this run, shown on the victory screen
+	boss_defeated:    bool, // set on the boss's killing blow; victory waits for her death fade
+	run_time:         f64, // seconds of live play this run, shown in the HUD timer (ms-accurate)
 	tilemap:          Tilemap,
 	player:           Player,
 	hellbots:         []Hellbot,
@@ -91,6 +97,12 @@ Game :: struct {
 	upgrade_prompt_kb:   rl.Texture2D, // "Q" key glyph shown for keyboard/mouse
 	music:               rl.Music, // looping gameplay theme, pumped every frame
 	tutorial:            Tutorial, // first-run input prompts shown over level 1
+	// Title-screen scene: the main_menu map (loaded once for its parallax backdrop,
+	// the boss arena's), a free-running clock that scrolls the backdrop and drives the
+	// hero's run cycle, and an intro clock that swings the title/buttons in on entry.
+	menu_tilemap:        Tilemap,
+	menu_time:           f32,
+	menu_intro_t:        f32,
 }
 
 g: Game
@@ -130,6 +142,14 @@ init :: proc() {
 		log.error("Failed to load level1.tmx")
 	}
 	g.tilemap = tm
+
+	// The title screen runs its own little scene; load its map once for the parallax
+	// backdrop it shares with the boss arena (main_menu_parallax_bg.png).
+	if mtm, mok := tilemap_load("assets/maps/main_menu.tmx"); mok {
+		g.menu_tilemap = mtm
+	} else {
+		log.error("Failed to load main_menu.tmx")
+	}
 
 	player_init(&g.player, tm.spawn)
 
@@ -231,7 +251,7 @@ update :: proc() {
 
 	switch g.screen {
 	case .Main_Menu:
-		main_menu_update()
+		main_menu_update(dt)
 	case .Controls:
 		controls_update()
 	case .Options:
@@ -262,12 +282,12 @@ update :: proc() {
 playing_update :: proc(dt: f32) {
 	// The world freezes for the upgrade choice and the game-over screen; otherwise
 	// it advances, and crossing the Hol milestone opens the (one-time) upgrade offer.
-	if g.choosing_upgrade {
+	if g.victory {
+		victory_menu_update()
+	} else if g.choosing_upgrade {
 		upgrade_choice_update()
 	} else if g.game_over {
-		if input_restart_pressed() {
-			restart_game()
-		}
+		game_over_menu_update()
 	} else if g.paused {
 		pause_menu_update()
 	} else {
@@ -322,13 +342,15 @@ playing_draw :: proc() {
 	if boss_is_engaged(&g.boss) {
 		draw_boss_hud()
 	}
-	if g.upgrades_pending > 0 && !g.choosing_upgrade && !g.game_over {
+	if g.upgrades_pending > 0 && !g.choosing_upgrade && !g.game_over && !g.victory {
 		draw_upgrade_prompt()
 	}
-	if g.choosing_upgrade {
+	if g.victory {
+		victory_menu_draw()
+	} else if g.choosing_upgrade {
 		upgrade_choice_draw()
 	} else if g.game_over {
-		draw_game_over()
+		game_over_menu_draw()
 	} else if g.paused {
 		pause_menu_draw()
 	} else {
@@ -340,6 +362,9 @@ playing_draw :: proc() {
 
 // Advance one frame of simulation: player, enemies, and the combat between them.
 update_world :: proc(dt: f32) {
+	// Accumulated in f64 so the HUD timer stays millisecond-accurate across a long run
+	// (f32 loses sub-millisecond precision once the total climbs past a few minutes).
+	g.run_time += f64(dt) // only ticks during live play (pause/death/upgrade freeze the world)
 	player_update(&g.player, g.tilemap, g.hellbots, g.weelbots, g.insects, &g.boss, g.camera, dt)
 
 	// Stepping into an exit zone warps to the linked level; everything below
@@ -399,8 +424,18 @@ update_world :: proc(dt: f32) {
 	player_reflected_hits_enemies(&g.player, g.hellbots, g.weelbots, g.insects, &g.boss)
 	player_apply_venom(&g.player, dt)
 
-	if player_is_dead(g.player) {
+	if player_is_dead(g.player) && !g.game_over {
 		g.game_over = true
+		g.game_over_sel = 0
+		rl.PlaySound(sfx.game_over)
+	}
+
+	// Victory: the killing blow flags boss_defeated; we hold off the overlay until her
+	// death fade has fully played out (boss no longer engaged) so the world reads as
+	// won, not frozen mid-animation.
+	if g.boss_defeated && !boss_is_engaged(&g.boss) && !g.victory {
+		g.victory = true
+		g.victory_sel = 0
 	}
 }
 
@@ -409,6 +444,10 @@ update_world :: proc(dt: f32) {
 // earned upgrades, and the milestone offers re-armed. Progress wiped before the
 // reload so player_reset recomputes health/aura from the now-empty upgrade set.
 restart_game :: proc() {
+	g.run_time = 0
+	g.enemies_killed = 0
+	g.victory = false
+	g.boss_defeated = false
 	g.player.hol = 0
 	g.player.upgrades = {}
 	g.upgrade_milestone = 0
@@ -416,6 +455,16 @@ restart_game :: proc() {
 	load_level("level1")
 	// load_level carries HP across room transitions; a fresh run starts at full.
 	g.player.hp = player_max_hp(g.player)
+}
+
+// Format a run duration (seconds) as MM:SS.mmm. Rounding to whole milliseconds is
+// done on the i64 total so the minute/second/millisecond fields stay consistent.
+format_run_time :: proc(seconds: f64) -> cstring {
+	total_ms := i64(seconds * 1000 + 0.5)
+	mins := i32(total_ms / 60000)
+	secs := i32(total_ms / 1000 % 60)
+	millis := i32(total_ms % 1000)
+	return rl.TextFormat("%02d:%02d.%03d", mins, secs, millis)
 }
 
 // Player health and aura bars, pinned to the top-left under the FPS counter.
@@ -469,6 +518,15 @@ draw_hud :: proc() {
 			uy += 12
 		}
 	}
+
+	// Run timer, pinned to the bottom-right corner as MM:SS.mmm (millisecond-accurate).
+	timer := format_run_time(g.run_time)
+	tsize: i32 = 22
+	tw := rl.MeasureText(timer, tsize)
+	tx := i32(rl.GetScreenWidth()) - tw - 12
+	ty := i32(rl.GetScreenHeight()) - tsize - 10
+	rl.DrawText(timer, tx + 2, ty + 2, tsize, {0, 0, 0, 160}) // drop shadow
+	rl.DrawText(timer, tx, ty, tsize, rl.RAYWHITE)
 }
 
 // Levera's name and HP bar, centered along the top of the screen for the duration
@@ -593,22 +651,6 @@ draw_stun_marker :: proc(box: rl.Rectangle, elapsed: f32) {
 	}
 }
 
-// Full-screen death overlay with a restart prompt.
-draw_game_over :: proc() {
-	w := rl.GetScreenWidth()
-	h := rl.GetScreenHeight()
-	rl.DrawRectangle(0, 0, w, h, {0, 0, 0, 170})
-
-	title: cstring = "YOU DIED"
-	prompt: cstring = "Press R or Enter to restart"
-	tsize: i32 = 64
-	psize: i32 = 20
-	tw := rl.MeasureText(title, tsize)
-	pw := rl.MeasureText(prompt, psize)
-	rl.DrawText(title, w / 2 - tw / 2, h / 2 - tsize, tsize, {230, 60, 50, 255})
-	rl.DrawText(prompt, w / 2 - pw / 2, h / 2 + 12, psize, rl.RAYWHITE)
-}
-
 update_camera :: proc() {
 	screen_w := f32(rl.GetScreenWidth())
 	screen_h := f32(rl.GetScreenHeight())
@@ -676,6 +718,7 @@ shutdown :: proc() {
 	menu_prompts_destroy(g.menu_prompts)
 	tutorial_glyphs_destroy(g.tutorial.glyphs)
 	tilemap_destroy(&g.tilemap)
+	tilemap_destroy(&g.menu_tilemap)
 	rl.UnloadMusicStream(g.music)
 	sound_shutdown()
 	rl.CloseAudioDevice()

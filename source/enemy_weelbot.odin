@@ -293,6 +293,7 @@ weelbot_fire :: proc(wb: ^Weelbot) {
 	dir := rl.Vector2{math.cos(rad), math.sin(rad)}
 	muzzle := weelbot_gun_pivot(wb^) + dir * WEELBOT_GUN_BARREL
 	wb.gun_recoil = 1 // full kick this shot; decays over the next frames
+	rl.PlaySound(sfx.weelbot_fire)
 	for &b in wb.bullets {
 		if !b.alive {
 			b = {pos = muzzle, vel = dir * WEELBOT_BULLET_SPEED, alive = true}

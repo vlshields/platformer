@@ -197,10 +197,15 @@ boss_enter_state :: proc(b: ^Boss, s: Boss_State) {
 	case .Bullet_Hell:
 		b.hell_ring_timer = 0
 		b.hell_spin = 0
+		rl.PlaySound(sfx.enemy_boss)
 	case .Summon:
 		b.summon_pending = true
-	case .Hover, .Beam_Charge, .Beam_Fire, .Pool_Cast, .Phase_Change:
-	// no per-state setup
+		rl.PlaySound(sfx.enemy_boss)
+	case .Beam_Charge, .Pool_Cast:
+		// Roar as the telegraphed wind-up begins (the player's cue to reposition).
+		rl.PlaySound(sfx.enemy_boss)
+	case .Hover, .Beam_Fire, .Phase_Change:
+	// no attack cue
 	}
 }
 

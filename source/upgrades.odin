@@ -115,8 +115,12 @@ upgrade_choice_update :: proc() {
 	mouse := rl.GetMousePosition()
 	for i in 0 ..< g.upgrade_n {
 		if rl.CheckCollisionPointRec(mouse, upgrade_card_rect(i)) {
+			if g.upgrade_sel != i {
+				rl.PlaySound(sfx.ui_nav)
+			}
 			g.upgrade_sel = i
 			if rl.IsMouseButtonPressed(.LEFT) {
+				rl.PlaySound(sfx.ui_confirm)
 				upgrade_choice_confirm()
 				return
 			}
@@ -129,6 +133,7 @@ upgrade_choice_update :: proc() {
 
 	if idx := input_menu_index(); idx >= 1 && idx <= g.upgrade_n {
 		g.upgrade_sel = idx - 1
+		rl.PlaySound(sfx.ui_confirm)
 		upgrade_choice_confirm()
 		return
 	}

@@ -21,6 +21,7 @@ JUMP_SPEED :: 295.0 // ~3 tiles of jump height
 MAX_FALL_SPEED :: 600.0
 MAX_JUMPS :: 2 // ground jump + one air (double) jump
 LAND_MIN_SPEED :: 200.0 // impact speed below which we skip the landing recovery
+FOOTSTEP_INTERVAL :: 0.28 // seconds between footfall sfx while running
 
 PLAYER_MAX_HP :: 175 // base ceiling; the Vitality upgrade raises it (see player_max_hp)
 VITALITY_HP_BONUS :: 45 // extra max HP granted by the Vitality upgrade
@@ -143,6 +144,7 @@ Player :: struct {
 	jumps_left:    int,
 	state:         Anim_State,
 	anim_time:     f32,
+	footstep_timer: f32, // counts down between footfall sfx while running
 	anims:         [Anim_State]Animation,
 	rifle:         rl.Texture2D,
 	aim_angle:     f32, // degrees, screen-space (0 = right, +90 = down); derived each frame
@@ -189,7 +191,13 @@ FACING_FLIP_TAN :: 0.176
 // filters thumb jitter so a near-horizontal or near-vertical hold settles cleanly
 // instead of twitching, which makes aiming straight forward or up much easier.
 // Mouse aim stays 1:1 -- a lagging cursor would feel worse, not better.
+//
+// The rate scales with stick deflection: SOFT at the dead-zone edge, RATE at full
+// tilt. A grazed stick drifts the aim gently instead of whipping it at flick
+// speed, while a committed full push stays as responsive as before. RATE also
+// drives the ease-to-cardinal snap when the stick is released.
 AIM_SMOOTH_RATE :: 18.0
+AIM_SMOOTH_SOFT :: 5.0
 
 MAX_BULLETS :: 64
 BULLET_SPEED :: 460.0
@@ -542,12 +550,27 @@ player_update :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []
 
 	// --- animation state ---
 	hard_landing := was_airborne && p.on_ground && impact_speed > LAND_MIN_SPEED
+	if hard_landing {
+		rl.PlaySound(sfx.player_land)
+	}
 	new_state := player_pick_state(p^, hard_landing, dashing)
 	if new_state != p.state {
 		p.state = new_state
 		p.anim_time = 0
 	} else {
 		p.anim_time += dt
+	}
+
+	// Footsteps tick out while running on the ground. Resetting the timer whenever
+	// the player isn't running means the first step lands promptly on the next run.
+	if p.state == .Run {
+		p.footstep_timer -= dt
+		if p.footstep_timer <= 0 {
+			rl.PlaySound(sfx.player_footstep)
+			p.footstep_timer = FOOTSTEP_INTERVAL
+		}
+	} else {
+		p.footstep_timer = 0
 	}
 
 	player_update_trail(p, dashing, dt)
@@ -731,7 +754,7 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 	p.fire_timer -= dt
 
 	pivot := player_rifle_pivot(p^)
-	if aim, ok := input_aim_point(pivot, camera); ok {
+	if aim, strength, ok := input_aim_point(pivot, camera); ok {
 		// Which way the aim points horizontally. Near straight up/down the
 		// horizontal lean is tiny, so a hair of stick drift (or a cursor sitting
 		// almost above the pivot) could flip the whole body back and forth. Only
@@ -764,14 +787,28 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 		desired := math.to_degrees(math.atan2(aim.y - pivot.y, aim.x - pivot.x))
 		delta := clamp(angle_norm(desired - forward), -AIM_LIMIT, AIM_LIMIT)
 		target_vert := p.facing_left ? delta : -delta
-		// Ease toward the stick on a pad (jitter filter); track the cursor exactly on
-		// mouse. aim_vert is stored relative to forward, so it stays continuous across
-		// a facing flip and the lerp never has to cross the 180deg seam.
+		// Ease toward the stick on a pad (jitter filter), faster the harder the
+		// stick is pushed; track the cursor exactly on mouse. aim_vert is stored
+		// relative to forward, so it stays continuous across a facing flip and the
+		// lerp never has to cross the 180deg seam.
 		if input.device == .Gamepad {
-			p.aim_vert = math.lerp(p.aim_vert, target_vert, min(AIM_SMOOTH_RATE * dt, 1))
+			rate := math.lerp(f32(AIM_SMOOTH_SOFT), AIM_SMOOTH_RATE, strength)
+			p.aim_vert = math.lerp(p.aim_vert, target_vert, min(rate * dt, 1))
 		} else {
 			p.aim_vert = target_vert
 		}
+	} else if input.device == .Gamepad {
+		// Right stick released: instead of freezing the reticle wherever it last
+		// pointed, ease it to the nearest cardinal. The body's facing already fixes
+		// left vs. right, so only the vertical tilt is chosen -- forward (level),
+		// straight up, or straight down, split at the 45deg midpoints between them.
+		rest_vert: f32 = 0 // level along the current facing
+		if p.aim_vert > 45 {
+			rest_vert = 90 // straight up
+		} else if p.aim_vert < -45 {
+			rest_vert = -90 // straight down
+		}
+		p.aim_vert = math.lerp(p.aim_vert, rest_vert, min(AIM_SMOOTH_RATE * dt, 1))
 	}
 
 	// Re-derive the absolute aim angle from the held tilt and the *current* facing
@@ -1086,8 +1123,16 @@ player_tick_enemy_poison :: proc(p: ^Player, hellbots: []Hellbot, weelbots: []We
 // Shed a small burst of Hol motes at a kill site -- one per Hol the kill is
 // worth. Each pops off in a random direction; the homing in player_update_hol_orbs
 // then reels them into the player. Excess spawns (pool full) are simply dropped.
+// Counts as one enemy kill on the run tally; the boss bounty pops orbs directly via
+// pop_hol_orbs so it tallies as a single kill rather than one per burst.
 @(private = "file")
 spawn_hol_orbs :: proc(p: ^Player, at: rl.Vector2) {
+	g.enemies_killed += 1
+	pop_hol_orbs(p, at)
+}
+
+@(private = "file")
+pop_hol_orbs :: proc(p: ^Player, at: rl.Vector2) {
 	spawned := 0
 	for &o in p.hol_orbs {
 		if o.active {
@@ -1107,11 +1152,14 @@ spawn_hol_orbs :: proc(p: ^Player, at: rl.Vector2) {
 	}
 }
 
-// A boss is worth a heap of Hol: shed several kills' worth of motes at once.
+// A boss is worth a heap of Hol: shed several kills' worth of motes at once. Tallies
+// as a single kill and flags the defeat that arms the victory screen.
 BOSS_BOUNTY_KILLS :: 8
 spawn_boss_bounty :: proc(p: ^Player, at: rl.Vector2) {
+	g.enemies_killed += 1
+	g.boss_defeated = true
 	for _ in 0 ..< BOSS_BOUNTY_KILLS {
-		spawn_hol_orbs(p, at)
+		pop_hol_orbs(p, at)
 	}
 }
 
@@ -1653,6 +1701,36 @@ player_draw :: proc(p: Player) {
 	}
 
 	player_draw_hol_orbs(p)
+}
+
+// Draw a looping run-with-rifle cycle in screen space for the title screen, with no
+// world or live player state involved. `anchor` is the feet position (bottom-center
+// of the frame), `scale` blows the 32px frame up to hero size, and the rifle is held
+// level along the facing with no recoil. Reuses the same run sheet and rifle-pivot
+// mapping as player_draw so the showcase reads as the real character.
+player_showcase_draw :: proc(p: Player, run_time: f32, anchor: rl.Vector2, scale: f32, facing_left: bool) {
+	run := p.anims[.Run]
+	frame := run.frames > 0 ? int(run_time * run.fps) % run.frames : 0
+
+	fs := FRAME_SIZE * scale
+	// Body frame's top-left in screen space; the feet sit on the frame's bottom edge.
+	top_left := rl.Vector2{anchor.x - fs / 2, anchor.y - fs}
+
+	src := rl.Rectangle{f32(frame * FRAME_SIZE), 0, FRAME_SIZE, FRAME_SIZE}
+	if facing_left {
+		src.width = -FRAME_SIZE
+	}
+	rl.DrawTexturePro(run.texture, src, {top_left.x, top_left.y, fs, fs}, {}, 0, rl.WHITE)
+
+	// Rifle overlay held level, mirrored on facing the same way player_draw does it.
+	rsrc := rl.Rectangle{0, 0, FRAME_SIZE, facing_left ? -FRAME_SIZE : FRAME_SIZE}
+	rorigin := rl.Vector2 {
+		RIFLE_PIVOT_X * scale,
+		(facing_left ? FRAME_SIZE - RIFLE_PIVOT_Y : RIFLE_PIVOT_Y) * scale,
+	}
+	pivot := rl.Vector2{top_left.x + RIFLE_PIVOT_X * scale, top_left.y + RIFLE_PIVOT_Y * scale}
+	aim: f32 = facing_left ? 180 : 0
+	rl.DrawTexturePro(p.rifle, rsrc, {pivot.x, pivot.y, fs, fs}, rorigin, aim, rl.WHITE)
 }
 
 // Draw the in-flight Hol motes as glowing white sparks in one additive rlgl batch

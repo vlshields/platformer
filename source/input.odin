@@ -120,17 +120,6 @@ input_special_pressed :: proc() -> bool {
 	return pressed
 }
 
-// Restart edge for the game-over screen: keyboard or the gamepad start button.
-input_restart_pressed :: proc() -> bool {
-	if rl.IsKeyPressed(.R) || rl.IsKeyPressed(.ENTER) {
-		return true
-	}
-	return(
-		rl.IsGamepadButtonPressed(GAMEPAD_ID, .MIDDLE_RIGHT) ||
-		rl.IsGamepadButtonPressed(GAMEPAD_ID, .RIGHT_FACE_DOWN) \
-	)
-}
-
 // Edge for claiming an offered upgrade from the HUD prompt: the Q key, or the
 // gamepad's back/select button (the left-of-center menu button).
 input_upgrade_pressed :: proc() -> bool {
@@ -147,6 +136,10 @@ input_pause_pressed :: proc() -> bool {
 }
 
 // --- menu navigation (used by the upgrade choice screen) ---------------------
+//
+// Each of these is read once per frame by whichever menu is active, so they double
+// as the one place to play the menu feedback clicks: the cue belongs with the edge
+// that triggered it, and every menu inherits it for free.
 
 // Horizontal menu step this frame: -1 (left) or +1 (right) on a fresh press of the
 // arrow/WASD keys or the D-pad, else 0. Edge-detected so the highlight moves one
@@ -155,11 +148,13 @@ input_menu_nav :: proc() -> int {
 	if rl.IsKeyPressed(.LEFT) ||
 	   rl.IsKeyPressed(.A) ||
 	   rl.IsGamepadButtonPressed(GAMEPAD_ID, .LEFT_FACE_LEFT) {
+		rl.PlaySound(sfx.ui_nav)
 		return -1
 	}
 	if rl.IsKeyPressed(.RIGHT) ||
 	   rl.IsKeyPressed(.D) ||
 	   rl.IsGamepadButtonPressed(GAMEPAD_ID, .LEFT_FACE_RIGHT) {
+		rl.PlaySound(sfx.ui_nav)
 		return 1
 	}
 	return 0
@@ -168,10 +163,13 @@ input_menu_nav :: proc() -> int {
 // Confirm edge for a menu selection: Enter/Space, or the gamepad's bottom face
 // button (A / cross).
 input_menu_confirm :: proc() -> bool {
-	if rl.IsKeyPressed(.ENTER) || rl.IsKeyPressed(.SPACE) {
+	if rl.IsKeyPressed(.ENTER) ||
+	   rl.IsKeyPressed(.SPACE) ||
+	   rl.IsGamepadButtonPressed(GAMEPAD_ID, .RIGHT_FACE_DOWN) {
+		rl.PlaySound(sfx.ui_confirm)
 		return true
 	}
-	return rl.IsGamepadButtonPressed(GAMEPAD_ID, .RIGHT_FACE_DOWN)
+	return false
 }
 
 // A number-key shortcut (1..3) pressed this frame, or 0 if none -- lets the player
@@ -196,11 +194,13 @@ input_menu_nav_v :: proc() -> int {
 	if rl.IsKeyPressed(.UP) ||
 	   rl.IsKeyPressed(.W) ||
 	   rl.IsGamepadButtonPressed(GAMEPAD_ID, .LEFT_FACE_UP) {
+		rl.PlaySound(sfx.ui_nav)
 		return -1
 	}
 	if rl.IsKeyPressed(.DOWN) ||
 	   rl.IsKeyPressed(.S) ||
 	   rl.IsGamepadButtonPressed(GAMEPAD_ID, .LEFT_FACE_DOWN) {
+		rl.PlaySound(sfx.ui_nav)
 		return 1
 	}
 	return 0
@@ -227,7 +227,11 @@ input_menu_adjust :: proc() -> f32 {
 // circle). Escape no longer closes the window (see SetExitKey in init), so it's
 // free to mean "back" here.
 input_menu_back :: proc() -> bool {
-	return rl.IsKeyPressed(.ESCAPE) || rl.IsGamepadButtonPressed(GAMEPAD_ID, .RIGHT_FACE_RIGHT)
+	if rl.IsKeyPressed(.ESCAPE) || rl.IsGamepadButtonPressed(GAMEPAD_ID, .RIGHT_FACE_RIGHT) {
+		rl.PlaySound(sfx.ui_back)
+		return true
+	}
+	return false
 }
 
 // World point the rifle should aim at, plus whether there's fresh aim input to
@@ -241,19 +245,26 @@ input_menu_back :: proc() -> bool {
 // the angle -- it zeroes the smaller component, snapping aim to horizontal/vertical
 // and bending diagonals toward the dominant axis. Radial keeps "the rifle points
 // exactly where the thumb points," with a clean circular dead spot in the middle.
-input_aim_point :: proc(pivot: rl.Vector2, camera: rl.Camera2D) -> (point: rl.Vector2, ok: bool) {
+//
+// strength is how far past the dead zone the stick is pushed, remapped to 0..1
+// (dead-zone edge = 0, full deflection = 1). Direction alone decides *where* the
+// aim points; strength lets the caller decide *how urgently* to follow it, so a
+// grazed stick nudges the rifle instead of whipping it. Mouse is always 1.
+input_aim_point :: proc(pivot: rl.Vector2, camera: rl.Camera2D) -> (point: rl.Vector2, strength: f32, ok: bool) {
 	if input.device == .Gamepad {
 		v := rl.Vector2 {
 			rl.GetGamepadAxisMovement(GAMEPAD_ID, .RIGHT_X),
 			rl.GetGamepadAxisMovement(GAMEPAD_ID, .RIGHT_Y),
 		}
 		dz := settings.aim_deadzone
-		if v.x * v.x + v.y * v.y < dz * dz { 	// inside the radius: centered
-			return {}, false
+		mag := rl.Vector2Length(v)
+		if mag < dz { 	// inside the radius: centered
+			return {}, 0, false
 		}
-		return pivot + v * AIM_PROJECT_DIST, true
+		strength = clamp((mag - dz) / (1 - dz), 0, 1)
+		return pivot + v * AIM_PROJECT_DIST, strength, true
 	}
-	return rl.GetScreenToWorld2D(rl.GetMousePosition(), camera), true
+	return rl.GetScreenToWorld2D(rl.GetMousePosition(), camera), 1, true
 }
 
 // Whether the fire input is held this frame, read from the active device: the

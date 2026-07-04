@@ -9,6 +9,17 @@ package game
 
 import rl "vendor:raylib"
 
+// Title-screen scene tuning: how fast the shared boss-arena backdrop drifts behind
+// the hero, and how big the running character is drawn.
+MENU_PBG_SPEED :: 42.0 // world px/sec fed to the parallax scroll
+MENU_HERO_SCALE :: 6.0 // 32px frame -> ~192px hero
+
+// Swing-in intro: each element slides in from one side, easing past its mark and
+// settling (ease-out-back). Items are staggered so they cascade rather than arrive
+// together.
+MENU_INTRO_DUR :: 0.55 // seconds an element takes to travel in
+MENU_INTRO_STAGGER :: 0.10 // delay added per successive item
+
 // Shared menu palette and button metrics.
 MENU_ACCENT :: rl.Color{255, 220, 120, 255} // highlighted frame / fill
 MENU_TITLE_GREEN :: rl.Color{170, 230, 110, 255} // acid-green title
@@ -32,8 +43,13 @@ main_menu_item_rect :: proc(i: int) -> rl.Rectangle {
 	}
 }
 
-main_menu_update :: proc() {
+main_menu_update :: proc(dt: f32) {
 	n := len(main_menu_items)
+
+	// The backdrop scroll and hero run cycle never stop; the intro clock drives the
+	// one-shot swing-in and saturates once everything has settled.
+	g.menu_time += dt
+	g.menu_intro_t += dt
 
 	// Mouse hover re-targets the highlight and a click activates -- but only while
 	// the mouse is the active device, so a still cursor doesn't override pad/kb nav.
@@ -41,8 +57,12 @@ main_menu_update :: proc() {
 		m := rl.GetMousePosition()
 		for i in 0 ..< n {
 			if rl.CheckCollisionPointRec(m, main_menu_item_rect(i)) {
+				if g.menu_sel != i {
+					rl.PlaySound(sfx.ui_nav)
+				}
 				g.menu_sel = i
 				if rl.IsMouseButtonPressed(.LEFT) {
+					rl.PlaySound(sfx.ui_confirm)
 					main_menu_activate(i)
 					return
 				}
@@ -81,20 +101,51 @@ quit_game :: proc() {
 	}
 }
 
+// Horizontal pixel offset for an element swinging in from a side. `delay` staggers
+// it after the intro clock starts; `from_left` chooses the entry side. The element
+// starts a full screen-width off-screen and eases in past its resting mark before
+// settling, so it reads as a swing rather than a slide.
+menu_swing_offset :: proc(delay: f32, from_left: bool) -> f32 {
+	p := clamp((g.menu_intro_t - delay) / MENU_INTRO_DUR, 0, 1)
+	// ease-out-back: overshoots 1 near the end for the settle-back.
+	c1 :: 1.70158
+	c3 :: c1 + 1.0
+	u := p - 1
+	eased := 1 + c3 * u * u * u + c1 * u * u
+	dist := f32(rl.GetScreenWidth())
+	return (from_left ? -1 : 1) * (1 - eased) * dist
+}
+
 main_menu_draw :: proc() {
 	sw := rl.GetScreenWidth()
 	sh := rl.GetScreenHeight()
 
+	// Scene: the boss-arena parallax scrolling behind a hero running in place. A
+	// synthetic camera target marching right makes the backdrop drift continuously.
+	scene_cam := rl.Camera2D {
+		target = {g.menu_time * MENU_PBG_SPEED, 0},
+		zoom   = 1,
+	}
+	parallax_draw(g.menu_tilemap, scene_cam)
+
+	// Off to the right so the centered menu column doesn't bury him.
+	hero_anchor := rl.Vector2{f32(sw) * 0.76, f32(sh) * 0.9}
+	player_showcase_draw(g.player, g.menu_time, hero_anchor, MENU_HERO_SCALE, false)
+
+	// Title swings in from the left; each menu button alternates sides beneath it.
 	title: cstring = "ACID BROOD"
 	tsize: i32 = 96
 	tw := rl.MeasureText(title, tsize)
 	tx := sw / 2 - tw / 2
 	ty := i32(f32(sh) * 0.40) - tsize - 36
-	rl.DrawText(title, tx + 3, ty + 3, tsize, {0, 0, 0, 160}) // drop shadow
-	rl.DrawText(title, tx, ty, tsize, MENU_TITLE_GREEN)
+	tdx := i32(menu_swing_offset(0, true))
+	rl.DrawText(title, tx + tdx + 3, ty + 3, tsize, {0, 0, 0, 160}) // drop shadow
+	rl.DrawText(title, tx + tdx, ty, tsize, MENU_TITLE_GREEN)
 
 	for item, i in main_menu_items {
-		draw_menu_button(main_menu_item_rect(i), item, i == g.menu_sel)
+		rect := main_menu_item_rect(i)
+		rect.x += menu_swing_offset(MENU_INTRO_STAGGER * f32(i + 1), i % 2 == 0)
+		draw_menu_button(rect, item, i == g.menu_sel)
 	}
 
 	draw_prompt_hint(
@@ -135,8 +186,12 @@ pause_menu_update :: proc() {
 		m := rl.GetMousePosition()
 		for i in 0 ..< n {
 			if rl.CheckCollisionPointRec(m, pause_menu_item_rect(i)) {
+				if g.pause_sel != i {
+					rl.PlaySound(sfx.ui_nav)
+				}
 				g.pause_sel = i
 				if rl.IsMouseButtonPressed(.LEFT) {
+					rl.PlaySound(sfx.ui_confirm)
 					pause_menu_activate(i)
 					return
 				}
@@ -170,6 +225,7 @@ pause_menu_activate :: proc(i: int) {
 		restart_game()
 		g.screen = .Main_Menu
 		g.menu_sel = 0
+		g.menu_intro_t = 0
 	}
 }
 
@@ -198,6 +254,192 @@ pause_menu_draw :: proc() {
 			{&g.menu_prompts.confirm, "Select"},
 			{&g.menu_prompts.back, "Resume"},
 		},
+	)
+	draw_cursor()
+}
+
+// --- game over screen --------------------------------------------------------
+
+// The death screen reuses the menu-button style over a darkened freeze-frame of
+// the world. Like the pause overlay it lives inside Playing (via g.game_over), so
+// the run isn't torn down until the player picks an option here.
+game_over_menu_items := [2]cstring{"Quit to Title", "Quit Game"}
+
+game_over_menu_item_rect :: proc(i: int) -> rl.Rectangle {
+	sw := f32(rl.GetScreenWidth())
+	sh := f32(rl.GetScreenHeight())
+	y0 := sh * 0.50
+	return {
+		sw / 2 - MENU_BTN_W / 2,
+		y0 + f32(i) * (MENU_BTN_H + MENU_BTN_GAP),
+		MENU_BTN_W,
+		MENU_BTN_H,
+	}
+}
+
+game_over_menu_update :: proc() {
+	n := len(game_over_menu_items)
+
+	if input.device == .Mouse_Keyboard {
+		m := rl.GetMousePosition()
+		for i in 0 ..< n {
+			if rl.CheckCollisionPointRec(m, game_over_menu_item_rect(i)) {
+				if g.game_over_sel != i {
+					rl.PlaySound(sfx.ui_nav)
+				}
+				g.game_over_sel = i
+				if rl.IsMouseButtonPressed(.LEFT) {
+					rl.PlaySound(sfx.ui_confirm)
+					game_over_menu_activate(i)
+					return
+				}
+			}
+		}
+	}
+
+	if nav := input_menu_nav_v(); nav != 0 {
+		g.game_over_sel = (g.game_over_sel + nav + n) % n
+	}
+	if input_menu_confirm() {
+		game_over_menu_activate(g.game_over_sel)
+	}
+}
+
+game_over_menu_activate :: proc(i: int) {
+	switch i {
+	case 0:
+		// Abandon the run and return to the title; restart_game wipes progress and
+		// reloads level 1 so a later Play starts clean.
+		g.game_over = false
+		restart_game()
+		g.screen = .Main_Menu
+		g.menu_sel = 0
+		g.menu_intro_t = 0
+	case 1:
+		quit_game()
+	}
+}
+
+game_over_menu_draw :: proc() {
+	sw := rl.GetScreenWidth()
+	sh := rl.GetScreenHeight()
+
+	// Darkened veil over the frozen world.
+	rl.DrawRectangle(0, 0, sw, sh, {0, 0, 0, 170})
+
+	title: cstring = "YOU DIED"
+	tsize: i32 = 72
+	tw := rl.MeasureText(title, tsize)
+	tx := sw / 2 - tw / 2
+	ty := i32(f32(sh) * 0.50) - tsize - 30
+	rl.DrawText(title, tx + 3, ty + 3, tsize, {0, 0, 0, 160}) // drop shadow
+	rl.DrawText(title, tx, ty, tsize, {230, 60, 50, 255})
+
+	for item, i in game_over_menu_items {
+		draw_menu_button(game_over_menu_item_rect(i), item, i == g.game_over_sel)
+	}
+
+	draw_prompt_hint(
+		{{&g.menu_prompts.nav_v, "Move"}, {&g.menu_prompts.confirm, "Select"}},
+	)
+	draw_cursor()
+}
+
+// --- victory screen ----------------------------------------------------------
+
+// Shown once Levera is down. Like the game-over screen it lives inside Playing (via
+// g.victory) as a transparent overlay over the frozen, won world; it reports the run
+// stats and offers the same two exits.
+victory_menu_items := [2]cstring{"Quit to Title", "Quit Game"}
+
+victory_menu_item_rect :: proc(i: int) -> rl.Rectangle {
+	sw := f32(rl.GetScreenWidth())
+	sh := f32(rl.GetScreenHeight())
+	y0 := sh * 0.58
+	return {
+		sw / 2 - MENU_BTN_W / 2,
+		y0 + f32(i) * (MENU_BTN_H + MENU_BTN_GAP),
+		MENU_BTN_W,
+		MENU_BTN_H,
+	}
+}
+
+victory_menu_update :: proc() {
+	n := len(victory_menu_items)
+
+	if input.device == .Mouse_Keyboard {
+		m := rl.GetMousePosition()
+		for i in 0 ..< n {
+			if rl.CheckCollisionPointRec(m, victory_menu_item_rect(i)) {
+				if g.victory_sel != i {
+					rl.PlaySound(sfx.ui_nav)
+				}
+				g.victory_sel = i
+				if rl.IsMouseButtonPressed(.LEFT) {
+					rl.PlaySound(sfx.ui_confirm)
+					victory_menu_activate(i)
+					return
+				}
+			}
+		}
+	}
+
+	if nav := input_menu_nav_v(); nav != 0 {
+		g.victory_sel = (g.victory_sel + nav + n) % n
+	}
+	if input_menu_confirm() {
+		victory_menu_activate(g.victory_sel)
+	}
+}
+
+victory_menu_activate :: proc(i: int) {
+	switch i {
+	case 0:
+		// Back to the title; restart_game wipes the run (clearing g.victory) and reloads
+		// level 1 so a later Play starts clean.
+		restart_game()
+		g.screen = .Main_Menu
+		g.menu_sel = 0
+		g.menu_intro_t = 0
+	case 1:
+		quit_game()
+	}
+}
+
+victory_menu_draw :: proc() {
+	sw := rl.GetScreenWidth()
+	sh := rl.GetScreenHeight()
+
+	// Transparent veil so the won world still reads through the overlay.
+	rl.DrawRectangle(0, 0, sw, sh, {10, 20, 14, 150})
+
+	title: cstring = "VICTORY"
+	tsize: i32 = 80
+	tw := rl.MeasureText(title, tsize)
+	tx := sw / 2 - tw / 2
+	ty := i32(f32(sh) * 0.30)
+	rl.DrawText(title, tx + 3, ty + 3, tsize, {0, 0, 0, 160}) // drop shadow
+	rl.DrawText(title, tx, ty, tsize, MENU_TITLE_GREEN)
+
+	// Run stats: completion time and total kills, centered under the title.
+	ssize: i32 = 30
+	sy := ty + tsize + 24
+	time_line := rl.TextFormat("Time   %s", format_run_time(g.run_time))
+	kills_line := rl.TextFormat("Enemies Slain   %d", i32(g.enemies_killed))
+	for line in ([2]cstring{time_line, kills_line}) {
+		lw := rl.MeasureText(line, ssize)
+		lx := sw / 2 - lw / 2
+		rl.DrawText(line, lx + 2, sy + 2, ssize, {0, 0, 0, 160})
+		rl.DrawText(line, lx, sy, ssize, rl.RAYWHITE)
+		sy += ssize + 10
+	}
+
+	for item, i in victory_menu_items {
+		draw_menu_button(victory_menu_item_rect(i), item, i == g.victory_sel)
+	}
+
+	draw_prompt_hint(
+		{{&g.menu_prompts.nav_v, "Move"}, {&g.menu_prompts.confirm, "Select"}},
 	)
 	draw_cursor()
 }
@@ -272,6 +514,7 @@ controls_update :: proc() {
 	if input.device == .Mouse_Keyboard {
 		m := rl.GetMousePosition()
 		if rl.CheckCollisionPointRec(m, controls_back_rect()) && rl.IsMouseButtonPressed(.LEFT) {
+			rl.PlaySound(sfx.ui_back)
 			g.screen = g.menu_return_screen
 		}
 	}
@@ -374,10 +617,16 @@ options_update :: proc(dt: f32) {
 		m := rl.GetMousePosition()
 		for i in 0 ..< OPT_COUNT {
 			if rl.CheckCollisionPointRec(m, options_row_rect(i)) {
+				if g.options_sel != i {
+					rl.PlaySound(sfx.ui_nav)
+				}
 				g.options_sel = i
 			}
 		}
 		if rl.CheckCollisionPointRec(m, options_back_rect()) {
+			if g.options_sel != OPT_COUNT {
+				rl.PlaySound(sfx.ui_nav)
+			}
 			g.options_sel = OPT_COUNT
 		}
 		if rl.IsMouseButtonDown(.LEFT) {
@@ -415,6 +664,7 @@ options_update :: proc(dt: f32) {
 	if input.device == .Mouse_Keyboard {
 		m := rl.GetMousePosition()
 		if rl.CheckCollisionPointRec(m, options_back_rect()) && rl.IsMouseButtonPressed(.LEFT) {
+			rl.PlaySound(sfx.ui_back)
 			g.screen = g.menu_return_screen
 			return
 		}
