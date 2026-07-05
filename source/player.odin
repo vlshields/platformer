@@ -1703,36 +1703,6 @@ player_draw :: proc(p: Player) {
 	player_draw_hol_orbs(p)
 }
 
-// Draw a looping run-with-rifle cycle in screen space for the title screen, with no
-// world or live player state involved. `anchor` is the feet position (bottom-center
-// of the frame), `scale` blows the 32px frame up to hero size, and the rifle is held
-// level along the facing with no recoil. Reuses the same run sheet and rifle-pivot
-// mapping as player_draw so the showcase reads as the real character.
-player_showcase_draw :: proc(p: Player, run_time: f32, anchor: rl.Vector2, scale: f32, facing_left: bool) {
-	run := p.anims[.Run]
-	frame := run.frames > 0 ? int(run_time * run.fps) % run.frames : 0
-
-	fs := FRAME_SIZE * scale
-	// Body frame's top-left in screen space; the feet sit on the frame's bottom edge.
-	top_left := rl.Vector2{anchor.x - fs / 2, anchor.y - fs}
-
-	src := rl.Rectangle{f32(frame * FRAME_SIZE), 0, FRAME_SIZE, FRAME_SIZE}
-	if facing_left {
-		src.width = -FRAME_SIZE
-	}
-	rl.DrawTexturePro(run.texture, src, {top_left.x, top_left.y, fs, fs}, {}, 0, rl.WHITE)
-
-	// Rifle overlay held level, mirrored on facing the same way player_draw does it.
-	rsrc := rl.Rectangle{0, 0, FRAME_SIZE, facing_left ? -FRAME_SIZE : FRAME_SIZE}
-	rorigin := rl.Vector2 {
-		RIFLE_PIVOT_X * scale,
-		(facing_left ? FRAME_SIZE - RIFLE_PIVOT_Y : RIFLE_PIVOT_Y) * scale,
-	}
-	pivot := rl.Vector2{top_left.x + RIFLE_PIVOT_X * scale, top_left.y + RIFLE_PIVOT_Y * scale}
-	aim: f32 = facing_left ? 180 : 0
-	rl.DrawTexturePro(p.rifle, rsrc, {pivot.x, pivot.y, fs, fs}, rorigin, aim, rl.WHITE)
-}
-
 // Draw the in-flight Hol motes as glowing white sparks in one additive rlgl batch
 // (a soft cool halo under a hot white core), so streams of them reading toward the
 // player pile up into bright trails the way the flamethrower embers do.

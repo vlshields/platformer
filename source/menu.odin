@@ -9,16 +9,24 @@ package game
 
 import rl "vendor:raylib"
 
-// Title-screen scene tuning: how fast the shared boss-arena backdrop drifts behind
-// the hero, and how big the running character is drawn.
+// Title-screen scene tuning: how fast the shared boss-arena backdrop drifts.
 MENU_PBG_SPEED :: 42.0 // world px/sec fed to the parallax scroll
-MENU_HERO_SCALE :: 6.0 // 32px frame -> ~192px hero
 
 // Swing-in intro: each element slides in from one side, easing past its mark and
 // settling (ease-out-back). Items are staggered so they cascade rather than arrive
 // together.
-MENU_INTRO_DUR :: 0.55 // seconds an element takes to travel in
-MENU_INTRO_STAGGER :: 0.10 // delay added per successive item
+MENU_INTRO_DUR :: 0.9 // seconds an element takes to travel in
+MENU_INTRO_STAGGER :: 0.16 // delay added per successive item
+
+// Play outro: the same elements swing back out the way they came in while a veil
+// eases the screen to black; only at full black does the world take over, which
+// then eases back in from black (see playing_draw). The veil overlaps the tail of
+// the slide-out so the hand-off reads as one motion, not two steps.
+MENU_OUTRO_DUR :: 0.5 // seconds an element takes to leave
+MENU_FADE_DELAY :: 0.35 // outro time before the veil starts thickening
+MENU_FADE_DUR :: 0.75 // veil ramp from clear to full black
+MENU_OUTRO_TOTAL :: MENU_FADE_DELAY + MENU_FADE_DUR // hand off once fully black
+PLAY_FADE_IN_DUR :: 0.8 // seconds Playing takes to ease in from black
 
 // Shared menu palette and button metrics.
 MENU_ACCENT :: rl.Color{255, 220, 120, 255} // highlighted frame / fill
@@ -46,10 +54,22 @@ main_menu_item_rect :: proc(i: int) -> rl.Rectangle {
 main_menu_update :: proc(dt: f32) {
 	n := len(main_menu_items)
 
-	// The backdrop scroll and hero run cycle never stop; the intro clock drives the
-	// one-shot swing-in and saturates once everything has settled.
+	// The backdrop scroll never stops; the intro clock drives the one-shot swing-in
+	// and saturates once everything has settled.
 	g.menu_time += dt
 	g.menu_intro_t += dt
+
+	// Leaving for the world: the outro owns the screen -- no hover, no navigation,
+	// no re-activation -- until the veil lands on black, then the run starts.
+	if g.menu_outro {
+		g.menu_outro_t += dt
+		if g.menu_outro_t >= MENU_OUTRO_TOTAL {
+			g.menu_outro = false
+			g.screen = .Playing
+			g.play_fade_t = PLAY_FADE_IN_DUR
+		}
+		return
+	}
 
 	// Mouse hover re-targets the highlight and a click activates -- but only while
 	// the mouse is the active device, so a still cursor doesn't override pad/kb nav.
@@ -81,7 +101,10 @@ main_menu_update :: proc(dt: f32) {
 main_menu_activate :: proc(i: int) {
 	switch i {
 	case 0:
-		g.screen = .Playing
+		// Play doesn't cut straight to the world -- it starts the outro; the switch
+		// to .Playing happens in main_menu_update once the veil is fully black.
+		g.menu_outro = true
+		g.menu_outro_t = 0
 	case 1:
 		g.menu_return_screen = .Main_Menu
 		g.screen = .Controls
@@ -105,14 +128,22 @@ quit_game :: proc() {
 // it after the intro clock starts; `from_left` chooses the entry side. The element
 // starts a full screen-width off-screen and eases in past its resting mark before
 // settling, so it reads as a swing rather than a slide.
+//
+// During the Play outro the motion mirrors: the element pulls back slightly, then
+// accelerates off the same side it entered from (ease-in-back, the reverse curve).
 menu_swing_offset :: proc(delay: f32, from_left: bool) -> f32 {
-	p := clamp((g.menu_intro_t - delay) / MENU_INTRO_DUR, 0, 1)
-	// ease-out-back: overshoots 1 near the end for the settle-back.
 	c1 :: 1.70158
 	c3 :: c1 + 1.0
+	dist := f32(rl.GetScreenWidth())
+	if g.menu_outro {
+		p := clamp((g.menu_outro_t - delay) / MENU_OUTRO_DUR, 0, 1)
+		eased := c3 * p * p * p - c1 * p * p // ease-in-back: dips below 0, then launches
+		return (from_left ? -1 : 1) * eased * dist
+	}
+	p := clamp((g.menu_intro_t - delay) / MENU_INTRO_DUR, 0, 1)
+	// ease-out-back: overshoots 1 near the end for the settle-back.
 	u := p - 1
 	eased := 1 + c3 * u * u * u + c1 * u * u
-	dist := f32(rl.GetScreenWidth())
 	return (from_left ? -1 : 1) * (1 - eased) * dist
 }
 
@@ -120,17 +151,13 @@ main_menu_draw :: proc() {
 	sw := rl.GetScreenWidth()
 	sh := rl.GetScreenHeight()
 
-	// Scene: the boss-arena parallax scrolling behind a hero running in place. A
-	// synthetic camera target marching right makes the backdrop drift continuously.
+	// Scene: the boss-arena parallax drifting continuously, driven by a synthetic
+	// camera target marching right.
 	scene_cam := rl.Camera2D {
 		target = {g.menu_time * MENU_PBG_SPEED, 0},
 		zoom   = 1,
 	}
 	parallax_draw(g.menu_tilemap, scene_cam)
-
-	// Off to the right so the centered menu column doesn't bury him.
-	hero_anchor := rl.Vector2{f32(sw) * 0.76, f32(sh) * 0.9}
-	player_showcase_draw(g.player, g.menu_time, hero_anchor, MENU_HERO_SCALE, false)
 
 	// Title swings in from the left; each menu button alternates sides beneath it.
 	title: cstring = "ACID BROOD"
@@ -146,6 +173,15 @@ main_menu_draw :: proc() {
 		rect := main_menu_item_rect(i)
 		rect.x += menu_swing_offset(MENU_INTRO_STAGGER * f32(i + 1), i % 2 == 0)
 		draw_menu_button(rect, item, i == g.menu_sel)
+	}
+
+	// During the Play outro the hint line and cursor vanish immediately (they'd
+	// invite input the outro ignores) and the veil eases the whole scene to black --
+	// quadratic, so darkness builds gently before committing.
+	if g.menu_outro {
+		t := clamp((g.menu_outro_t - MENU_FADE_DELAY) / MENU_FADE_DUR, 0, 1)
+		rl.DrawRectangle(0, 0, sw, sh, {0, 0, 0, u8(255 * t * t)})
+		return
 	}
 
 	draw_prompt_hint(

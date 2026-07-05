@@ -103,6 +103,9 @@ Game :: struct {
 	menu_tilemap:        Tilemap,
 	menu_time:           f32,
 	menu_intro_t:        f32,
+	menu_outro:          bool, // Play was picked: elements swing out and the veil ramps to black
+	menu_outro_t:        f32,
+	play_fade_t:         f32, // remaining ease-in from black after the title hands off to Playing
 }
 
 g: Game
@@ -280,6 +283,12 @@ update :: proc() {
 // One frame of the live game: world simulation (unless frozen for a menu/death),
 // milestone bookkeeping, and the camera follow.
 playing_update :: proc(dt: f32) {
+	// Finish easing in from the title hand-off. Purely visual -- the world runs
+	// underneath, so the fade never stalls play.
+	if g.play_fade_t > 0 {
+		g.play_fade_t -= dt
+	}
+
 	// The world freezes for the upgrade choice and the game-over screen; otherwise
 	// it advances, and crossing the Hol milestone opens the (one-time) upgrade offer.
 	if g.victory {
@@ -357,6 +366,14 @@ playing_draw :: proc() {
 		tutorial_draw() // first-run input prompts, only over the live (unpaused) world
 		draw_cursor()
 	}
+
+	// Ease in from the title outro's black: the veil thins quadratically, so it
+	// lingers dark for a beat and then clears gently into the level.
+	if g.play_fade_t > 0 {
+		t := clamp(g.play_fade_t / PLAY_FADE_IN_DUR, 0, 1)
+		rl.DrawRectangle(0, 0, rl.GetScreenWidth(), rl.GetScreenHeight(), {0, 0, 0, u8(255 * t * t)})
+	}
+
 	rl.DrawFPS(10, 10)
 }
 
