@@ -17,17 +17,20 @@ import rl "vendor:raylib"
 
 BOSS_NAME :: "Levera Bugatha"
 
-BOSS_FRAME :: 32 // sprite sheet cell, px
+BOSS_FRAME :: 64 // sprite sheet cell, px, drawn at native size
 BOSS_FLAP_FRAMES :: 8
 BOSS_FLAP_FPS :: 12.0
-BOSS_HITBOX_W :: 26
-BOSS_HITBOX_H :: 24
-BOSS_OFFSET_X :: (BOSS_FRAME - BOSS_HITBOX_W) / 2 // 3: box centered in frame
-BOSS_OFFSET_Y :: (BOSS_FRAME - BOSS_HITBOX_H) / 2 // 4
+BOSS_DEATH_CELL_W :: 90 // death sheet cell, px (wider than the body: the debris spreads)
+BOSS_DEATH_CELL_H :: 55
+BOSS_DEATH_FRAMES :: 12
+BOSS_DEATH_FPS :: 12.0
+BOSS_HITBOX_W :: 52
+BOSS_HITBOX_H :: 48
+BOSS_OFFSET_X :: (BOSS_FRAME - BOSS_HITBOX_W) / 2 // 6: box centered in frame
+BOSS_OFFSET_Y :: (BOSS_FRAME - BOSS_HITBOX_H) / 2 // 8
 
 BOSS_MAX_HP :: 200
 BOSS_FLASH_TIME :: 0.10
-BOSS_DEATH_TIME :: 1.3 // seconds the death fade plays
 
 // Hovering flight: she eases toward a hover point above the arena, no gravity.
 BOSS_SPEED :: 95.0
@@ -90,7 +93,7 @@ Boss :: struct {
 	vel:             rl.Vector2,
 	facing_left:     bool,
 	active:          bool, // alive and fighting
-	dying:           bool, // playing the death fade, then gone
+	dying:           bool, // playing the death clip, then gone
 	death_time:      f32,
 	hp:              int,
 	flash:           f32, // 1 on a hit, decays (white flash)
@@ -118,6 +121,7 @@ Boss :: struct {
 
 Boss_Assets :: struct {
 	flap:         rl.Texture2D,
+	death:        rl.Texture2D,
 	flash_shader: rl.Shader,
 	flash_loc:    i32,
 }
@@ -127,6 +131,7 @@ boss_assets_load :: proc() -> Boss_Assets {
 	shader := rl.LoadShaderFromMemory(nil, strings.clone_to_cstring(HELLBOT_FLASH_FS, context.temp_allocator))
 	return {
 		flap = rl.LoadTexture("assets/sprites/enemies/bosses/boss1_giant_insect.png"),
+		death = rl.LoadTexture("assets/sprites/enemies/bosses/boss1_giant_insect_death.png"),
 		flash_shader = shader,
 		flash_loc = rl.GetShaderLocation(shader, "flash"),
 	}
@@ -134,6 +139,7 @@ boss_assets_load :: proc() -> Boss_Assets {
 
 boss_assets_destroy :: proc(assets: ^Boss_Assets) {
 	rl.UnloadTexture(assets.flap)
+	rl.UnloadTexture(assets.death)
 	rl.UnloadShader(assets.flash_shader)
 }
 
@@ -219,7 +225,7 @@ boss_update :: proc(b: ^Boss, p: ^Player, tm: Tilemap, dt: f32) {
 	if !b.active {
 		if b.dying {
 			b.death_time += dt
-			if b.death_time >= BOSS_DEATH_TIME {
+			if b.death_time >= f32(BOSS_DEATH_FRAMES) / BOSS_DEATH_FPS {
 				b.dying = false
 			}
 		}
@@ -489,6 +495,22 @@ boss_draw :: proc(b: Boss, assets: Boss_Assets) {
 		}
 	}
 
+	// Slain: the death clip plays her bursting into husk debris that dissolves to
+	// nothing (the sheet fades itself out; no tint needed). Its cells are wider than
+	// the body, so center the frame on her core.
+	if b.dying {
+		frame := min(int(b.death_time * BOSS_DEATH_FPS), BOSS_DEATH_FRAMES - 1)
+		src := rl.Rectangle{f32(frame * BOSS_DEATH_CELL_W), 0, BOSS_DEATH_CELL_W, BOSS_DEATH_CELL_H}
+		if b.facing_left {
+			src.width = -BOSS_DEATH_CELL_W
+		}
+		w := f32(BOSS_DEATH_CELL_W)
+		h := f32(BOSS_DEATH_CELL_H)
+		c := boss_center(b)
+		rl.DrawTexturePro(assets.death, src, {c.x - w / 2, c.y - h / 2, w, h}, {}, 0, rl.WHITE)
+		return
+	}
+
 	// Body.
 	frame := int(b.anim_time * BOSS_FLAP_FPS) % BOSS_FLAP_FRAMES
 	src := rl.Rectangle{f32(frame * BOSS_FRAME), 0, BOSS_FRAME, BOSS_FRAME}
@@ -497,27 +519,21 @@ boss_draw :: proc(b: Boss, assets: Boss_Assets) {
 	}
 	dst := rl.Rectangle{b.box.x - BOSS_OFFSET_X, b.box.y - BOSS_OFFSET_Y, BOSS_FRAME, BOSS_FRAME}
 
-	tint := rl.WHITE
-	if b.dying {
-		// Fade out over the death window.
-		tint.a = u8(255 * (1 - clamp(b.death_time / BOSS_DEATH_TIME, 0, 1)))
-	}
-
-	if b.flash > 0 && !b.dying {
+	if b.flash > 0 {
 		flash := b.flash
 		rl.SetShaderValue(assets.flash_shader, assets.flash_loc, &flash, .FLOAT)
 		rl.BeginShaderMode(assets.flash_shader)
 		rl.DrawTexturePro(assets.flap, src, dst, {}, 0, rl.WHITE)
 		rl.EndShaderMode()
-	} else if !b.dying && poison_overlay_begin(b.poison_timer) {
+	} else if poison_overlay_begin(b.poison_timer) {
 		rl.DrawTexturePro(assets.flap, src, dst, {}, 0, rl.WHITE)
 		rl.EndShaderMode()
 	} else {
-		rl.DrawTexturePro(assets.flap, src, dst, {}, 0, tint)
+		rl.DrawTexturePro(assets.flap, src, dst, {}, 0, rl.WHITE)
 	}
 
 	// Beam / its telegraph draws over the body, emanating from her core. Only while
-	// she's alive and casting -- never trailing out of the death fade.
+	// she's alive and casting -- never trailing out of the death clip.
 	if b.active {
 		if b.state == .Beam_Charge {
 			boss_draw_beam_charge(b)
