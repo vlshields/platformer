@@ -71,6 +71,7 @@ Game :: struct {
 	boss_defeated:    bool, // set on the boss's killing blow; victory waits for her death clip
 	run_time:         f64, // seconds of live play this run, shown in the HUD timer (ms-accurate)
 	in_hub:           bool, // the base room is loaded: no run timer (it starts on level1)
+	exit_hint_t:      f32, // seconds left on the "slay all enemies" HUD hint after bumping a locked exit
 	tilemap:          Tilemap,
 	player:           Player,
 	hellbots:         []Hellbot,
@@ -227,6 +228,7 @@ load_level :: proc(name: string) {
 	g.insects = insects_spawn(tm.insect_spawns)
 	g.npcs = npcs_spawn(tm.npc_spawns)
 	g.game_over = false
+	g.exit_hint_t = 0
 	g.boss_fight_active = false // fresh tilemap restores the gate; the room re-arms
 	boss_deactivate(&g.boss)
 	// The input tutorial runs over level 1 only, the first time the player enters it;
@@ -399,6 +401,30 @@ playing_draw :: proc() {
 	rl.DrawFPS(10, 10)
 }
 
+EXIT_HINT_DUR :: 1.5 // seconds the locked-exit hint lingers after leaving the zone
+
+// Enemies still standing in the room. The killing blow is what opens the exits,
+// so a bot mid-death-animation (state .Dead, still active) no longer counts.
+enemies_alive :: proc() -> int {
+	n := 0
+	for hb in g.hellbots {
+		if hb.active && hb.state != .Dead {
+			n += 1
+		}
+	}
+	for wb in g.weelbots {
+		if wb.active && wb.state != .Dead {
+			n += 1
+		}
+	}
+	for it in g.insects {
+		if it.active {
+			n += 1
+		}
+	}
+	return n
+}
+
 // Advance one frame of simulation: player, enemies, and the combat between them.
 update_world :: proc(dt: f32) {
 	// Accumulated in f64 so the HUD timer stays millisecond-accurate across a long run
@@ -413,9 +439,15 @@ update_world :: proc(dt: f32) {
 
 	// Stepping into an exit zone warps to the linked level; everything below
 	// operates on this frame's (about-to-be-discarded) world, so bail out first.
+	// Outside the base hub the exit stays sealed until every enemy in the room is
+	// slain; bumping a sealed exit raises a short HUD hint instead.
+	g.exit_hint_t = max(g.exit_hint_t - dt, 0)
 	if target, ok := tilemap_player_exit(g.tilemap, g.player.box); ok {
-		load_level(target)
-		return
+		if g.in_hub || enemies_alive() == 0 {
+			load_level(target)
+			return
+		}
+		g.exit_hint_t = EXIT_HINT_DUR
 	}
 
 	// Stepping into the arena trigger seals the room: the gate drops and the fight
@@ -579,6 +611,20 @@ draw_hud :: proc() {
 	ty := i32(rl.GetScreenHeight()) - tsize - 10
 	rl.DrawText(timer, tx + 2, ty + 2, tsize, {0, 0, 0, 160}) // drop shadow
 	rl.DrawText(timer, tx, ty, tsize, rl.RAYWHITE)
+
+	// Locked-exit hint: the player bumped an exit while enemies remain. Centered
+	// above the timer line, fading out over the last part of its linger.
+	if g.exit_hint_t > 0 {
+		n := enemies_alive()
+		hint := rl.TextFormat("SLAY ALL ENEMIES TO PROCEED  (%d LEFT)", i32(n))
+		hsize: i32 = 20
+		alpha := u8(255 * clamp(g.exit_hint_t / (EXIT_HINT_DUR * 0.5), 0, 1))
+		hw := rl.MeasureText(hint, hsize)
+		hx := (i32(rl.GetScreenWidth()) - hw) / 2
+		hy2 := i32(rl.GetScreenHeight()) - hsize - 48
+		rl.DrawText(hint, hx + 2, hy2 + 2, hsize, {0, 0, 0, alpha / 2})
+		rl.DrawText(hint, hx, hy2, hsize, {255, 120, 90, alpha})
+	}
 }
 
 // Levera's name and HP bar, centered along the top of the screen for the duration
