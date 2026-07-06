@@ -49,6 +49,7 @@ Tilemap :: struct {
 	hellbot_spawns:        []rl.Vector2, // hellbot spawn points, in pixels
 	weelbot_spawns:        []rl.Vector2, // weelbot spawn points, in pixels
 	insect_spawns:         []rl.Vector2, // insect spawn points, in pixels
+	npc_spawns:            []rl.Vector2, // NPC spawn points (feet), in pixels
 	exits:                 []Exit_Zone, // level-transition trigger zones
 	triggers:              []Trigger_Zone, // named-event trigger zones (e.g. boss fight)
 	boss_spawn:            rl.Vector2, // boss spawn point, in pixels
@@ -138,6 +139,7 @@ parse_objects :: proc(doc: ^xml.Document, map_id: xml.Element_ID, tm: ^Tilemap) 
 	hellbots := make([dynamic]rl.Vector2)
 	weelbots := make([dynamic]rl.Vector2)
 	insects := make([dynamic]rl.Vector2)
+	npcs := make([dynamic]rl.Vector2)
 	exits := make([dynamic]Exit_Zone)
 	triggers := make([dynamic]Trigger_Zone)
 
@@ -196,6 +198,14 @@ parse_objects :: proc(doc: ^xml.Document, map_id: xml.Element_ID, tm: ^Tilemap) 
 			}
 
 			pos := rl.Vector2{x, y}
+
+			// NPC points (e.g. Vermus in the base hub). Like the player spawn, the
+			// point marks where the character's feet rest.
+			if type == "NPC" {
+				append(&npcs, pos)
+				continue
+			}
+
 			switch name {
 			case "Player":
 				tm.spawn = pos
@@ -212,6 +222,7 @@ parse_objects :: proc(doc: ^xml.Document, map_id: xml.Element_ID, tm: ^Tilemap) 
 	tm.hellbot_spawns = hellbots[:]
 	tm.weelbot_spawns = weelbots[:]
 	tm.insect_spawns = insects[:]
+	tm.npc_spawns = npcs[:]
 	tm.exits = exits[:]
 	tm.triggers = triggers[:]
 }
@@ -285,6 +296,7 @@ tilemap_destroy :: proc(tm: ^Tilemap) {
 	delete(tm.hellbot_spawns)
 	delete(tm.weelbot_spawns)
 	delete(tm.insect_spawns)
+	delete(tm.npc_spawns)
 	for exit in tm.exits {
 		delete(exit.target)
 	}

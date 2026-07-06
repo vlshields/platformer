@@ -1,9 +1,10 @@
 // First-run input tutorial: a sequence of prompts shown over the level-1 world,
 // one at a time, each teaching a single control. A prompt clears the instant the
 // player performs its action (see the tutorial_notify_* hooks called from the
-// player update), and the next one takes its place. The whole sequence is also
-// dismissed the moment the player leaves level 1 (see load_level), so it never
-// follows them past the opening level whether or not they finished it.
+// player update), and the next one takes its place. The sequence begins the first
+// time the player enters level 1 from the base and is dismissed the moment they
+// leave it (see load_level), so it never follows them past the opening level
+// whether or not they finished it.
 //
 // Glyphs track the active input device (keyboard/mouse vs. gamepad) via the shared
 // Menu_Glyph machinery in menu.odin, so each prompt shows the control the player is
@@ -56,8 +57,8 @@ tutorial_glyphs_destroy :: proc(g: Tutorial_Glyphs) {
 	}
 }
 
-// Begin the sequence at the first prompt. Called once when the opening level-1
-// world is set up (see init); progressing to any other level ends it.
+// Begin the sequence at the first prompt. Called the first time the player enters
+// level 1 (see load_level); progressing to any other level ends it.
 tutorial_start :: proc() {
 	g.tutorial.step = .Aim_Fire
 }

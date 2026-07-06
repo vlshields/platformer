@@ -68,8 +68,9 @@ Game :: struct {
 	victory:          bool, // the final boss is down; the victory overlay is up over a frozen world
 	victory_sel:      int, // highlighted item on the victory overlay
 	enemies_killed:   int, // running kill tally this run, shown on the victory screen
-	boss_defeated:    bool, // set on the boss's killing blow; victory waits for her death fade
+	boss_defeated:    bool, // set on the boss's killing blow; victory waits for her death clip
 	run_time:         f64, // seconds of live play this run, shown in the HUD timer (ms-accurate)
+	in_hub:           bool, // the base room is loaded: no run timer (it starts on level1)
 	tilemap:          Tilemap,
 	player:           Player,
 	hellbots:         []Hellbot,
@@ -78,6 +79,8 @@ Game :: struct {
 	weelbot_assets:   Weelbot_Assets,
 	insects:          []Insect,
 	insect_assets:    Insect_Assets,
+	npcs:             []Npc,
+	npc_assets:       Npc_Assets,
 	camera:           rl.Camera2D,
 	boss_fight_active: bool, // set when the player trips the arena trigger; seals the room
 	boss:             Boss,
@@ -97,6 +100,7 @@ Game :: struct {
 	upgrade_prompt_kb:   rl.Texture2D, // "Q" key glyph shown for keyboard/mouse
 	music:               rl.Music, // looping gameplay theme, pumped every frame
 	tutorial:            Tutorial, // first-run input prompts shown over level 1
+	tutorial_played:     bool, // the level-1 tutorial has already run once this session
 	// Title-screen scene: the main_menu map (loaded once for its parallax backdrop,
 	// the boss arena's), a free-running clock that scrolls the backdrop and drives the
 	// hero's run cycle, and an intro clock that swings the title/buttons in on entry.
@@ -140,11 +144,14 @@ init :: proc() {
 	g.poison_shader = rl.LoadShaderFromMemory(nil, strings.clone_to_cstring(POISON_FS, context.temp_allocator))
 	g.poison_loc = rl.GetShaderLocation(g.poison_shader, "poison")
 
-	tm, ok := tilemap_load("assets/maps/level1.tmx")
+	// The game opens in the base: a safe hub room with no enemies. The run (and its
+	// timer) properly begins when the player exits into level1.
+	tm, ok := tilemap_load("assets/maps/base.tmx")
 	if !ok {
-		log.error("Failed to load level1.tmx")
+		log.error("Failed to load base.tmx")
 	}
 	g.tilemap = tm
+	g.in_hub = true
 
 	// The title screen runs its own little scene; load its map once for the parallax
 	// backdrop it shares with the boss arena (main_menu_parallax_bg.png).
@@ -165,6 +172,9 @@ init :: proc() {
 	g.insect_assets = insect_assets_load()
 	g.insects = insects_spawn(g.tilemap.insect_spawns)
 
+	g.npc_assets = npc_assets_load()
+	g.npcs = npcs_spawn(g.tilemap.npc_spawns)
+
 	g.boss_assets = boss_assets_load()
 
 	// Glyphs for the "Upgrade Available" HUD prompt, one per input device.
@@ -176,9 +186,10 @@ init :: proc() {
 	g.control_rows = controls_load()
 	g.menu_prompts = menu_prompts_load()
 
-	// The opening level-1 world starts the input tutorial; leaving level 1 ends it.
+	// The tutorial lives on level 1; it kicks off the first time the player enters
+	// it from the base (see load_level). Only the glyphs load up front.
 	g.tutorial.glyphs = tutorial_glyphs_load()
-	tutorial_start()
+	g.tutorial.step = .Done
 
 	g.camera = {
 		zoom = CAMERA_ZOOM,
@@ -201,8 +212,10 @@ load_level :: proc(name: string) {
 	delete(g.hellbots)
 	delete(g.weelbots)
 	delete(g.insects)
+	delete(g.npcs)
 
 	g.tilemap = tm
+	g.in_hub = name == "base"
 	g.player.spawn = tm.spawn
 	// HP carries over between rooms: a transition cleans up in-flight state but
 	// shouldn't heal the player. Stash it across the reset (which refills to max).
@@ -212,10 +225,18 @@ load_level :: proc(name: string) {
 	g.hellbots = hellbots_spawn(tm.hellbot_spawns)
 	g.weelbots = weelbots_spawn(tm.weelbot_spawns)
 	g.insects = insects_spawn(tm.insect_spawns)
+	g.npcs = npcs_spawn(tm.npc_spawns)
 	g.game_over = false
 	g.boss_fight_active = false // fresh tilemap restores the gate; the room re-arms
 	boss_deactivate(&g.boss)
-	tutorial_end() // the tutorial lives only on the opening level; progressing clears it
+	// The input tutorial runs over level 1 only, the first time the player enters it;
+	// moving to any other room clears whatever prompt is up.
+	if name == "level1" && !g.tutorial_played {
+		g.tutorial_played = true
+		tutorial_start()
+	} else {
+		tutorial_end()
+	}
 }
 
 // Begin the bossroom1 fight: drop the stepping-stone gate behind the player so they
@@ -333,6 +354,7 @@ playing_draw :: proc() {
 
 	rl.BeginMode2D(g.camera)
 	tilemap_draw(g.tilemap)
+	npcs_draw(g.npcs, g.npc_assets)
 	hellbots_draw(g.hellbots, g.hellbot_assets)
 	weelbots_draw(g.weelbots, g.weelbot_assets)
 	insects_draw(g.insects, g.insect_assets)
@@ -381,8 +403,13 @@ playing_draw :: proc() {
 update_world :: proc(dt: f32) {
 	// Accumulated in f64 so the HUD timer stays millisecond-accurate across a long run
 	// (f32 loses sub-millisecond precision once the total climbs past a few minutes).
-	g.run_time += f64(dt) // only ticks during live play (pause/death/upgrade freeze the world)
+	// Only ticks during live play (pause/death/upgrade freeze the world), and not in
+	// the base hub -- the run clock starts when the player steps into level1.
+	if !g.in_hub {
+		g.run_time += f64(dt)
+	}
 	player_update(&g.player, g.tilemap, g.hellbots, g.weelbots, g.insects, &g.boss, g.camera, dt)
+	npcs_update(g.npcs, dt)
 
 	// Stepping into an exit zone warps to the linked level; everything below
 	// operates on this frame's (about-to-be-discarded) world, so bail out first.
@@ -448,7 +475,7 @@ update_world :: proc(dt: f32) {
 	}
 
 	// Victory: the killing blow flags boss_defeated; we hold off the overlay until her
-	// death fade has fully played out (boss no longer engaged) so the world reads as
+	// death clip has fully played out (boss no longer engaged) so the world reads as
 	// won, not frozen mid-animation.
 	if g.boss_defeated && !boss_is_engaged(&g.boss) && !g.victory {
 		g.victory = true
@@ -456,10 +483,11 @@ update_world :: proc(dt: f32) {
 	}
 }
 
-// Death ends the run. There is no checkpoint or in-place revive: restarting begins
-// a brand-new run from the first level with a clean slate -- no banked Hol, no
-// earned upgrades, and the milestone offers re-armed. Progress wiped before the
-// reload so player_reset recomputes health/aura from the now-empty upgrade set.
+// Death ends the run. There is no checkpoint or in-place revive: restarting drops
+// the player back in the base hub with a clean slate -- no banked Hol, no earned
+// upgrades, and the milestone offers re-armed. Progress wiped before the reload so
+// player_reset recomputes health/aura from the now-empty upgrade set. The run
+// timer sits at zero until they step out into level1 again.
 restart_game :: proc() {
 	g.run_time = 0
 	g.enemies_killed = 0
@@ -469,7 +497,7 @@ restart_game :: proc() {
 	g.player.upgrades = {}
 	g.upgrade_milestone = 0
 	g.upgrades_pending = 0
-	load_level("level1")
+	load_level("base")
 	// load_level carries HP across room transitions; a fresh run starts at full.
 	g.player.hp = player_max_hp(g.player)
 }
@@ -536,8 +564,15 @@ draw_hud :: proc() {
 		}
 	}
 
-	// Run timer, pinned to the bottom-right corner as MM:SS.mmm (millisecond-accurate).
-	timer := format_run_time(g.run_time)
+	// Run timer, pinned to the bottom-right corner. Hidden in the base hub, where
+	// the run hasn't started yet. The live readout shows tenths (MM:SS.d) -- a
+	// millisecond field churns too fast to read; the victory screen still reports
+	// the final time millisecond-accurate.
+	if g.in_hub {
+		return
+	}
+	total_tenths := i64(g.run_time * 10)
+	timer := rl.TextFormat("%02d:%02d.%d", i32(total_tenths / 600), i32(total_tenths / 10 % 60), i32(total_tenths % 10))
 	tsize: i32 = 22
 	tw := rl.MeasureText(timer, tsize)
 	tx := i32(rl.GetScreenWidth()) - tw - 12
@@ -727,6 +762,8 @@ shutdown :: proc() {
 	hellbots_destroy(g.hellbots, &g.hellbot_assets)
 	weelbots_destroy(g.weelbots, &g.weelbot_assets)
 	insects_destroy(g.insects, &g.insect_assets)
+	delete(g.npcs)
+	npc_assets_destroy(&g.npc_assets)
 	boss_assets_destroy(&g.boss_assets)
 	rl.UnloadShader(g.poison_shader)
 	rl.UnloadTexture(g.upgrade_prompt_pad)
