@@ -52,6 +52,64 @@ INSECT_VENOM_DOT_DURATION :: 1.6 // seconds the poison lingers (6 ticks)
 INSECT_VENOM_GLOW_COLOR :: rl.Color{170, 255, 70, 90}
 INSECT_VENOM_CORE_COLOR :: rl.Color{210, 255, 130, 255}
 
+// Venom splash: small droplets thrown back off a platform tile when venom strikes
+// it (the venom cousin of the laser's impact sparks). Shared by every venom
+// shooter -- the insects here and the boss (globs and beam) in enemy_boss.odin.
+VENOM_SPLASH_PER_HIT :: 5
+VENOM_SPLASH_SPEED :: 110.0 // px/s, scaled by a random 0.4..1.0 per droplet
+VENOM_SPLASH_LIFE :: 0.35 // seconds, scaled by a random 0.6..1.0 per droplet
+VENOM_SPLASH_GRAVITY :: 380.0 // px/s^2, so droplets arc down as they fade
+VENOM_SPLASH_SPREAD :: 60 // degrees either side of the rebound direction
+
+INSECT_MAX_SPLASH :: 16 // per insect; a burst is 5 droplets living ~0.35s
+
+// Throw a small fan of venom droplets back off the surface, centered on the
+// impact's rebound (the reverse of its travel) and spread to either side.
+venom_splash_spawn :: proc(pool: []Spark, at, incoming: rl.Vector2) {
+	base := math.atan2(-incoming.y, -incoming.x) // rebound direction, radians
+	spawned := 0
+	for &s in pool {
+		if s.life > 0 {
+			continue
+		}
+		ang := base + math.to_radians(f32(rl.GetRandomValue(-VENOM_SPLASH_SPREAD, VENOM_SPLASH_SPREAD)))
+		spd := VENOM_SPLASH_SPEED * f32(rl.GetRandomValue(40, 100)) / 100
+		s = {
+			pos  = at,
+			vel  = {math.cos(ang), math.sin(ang)} * spd,
+			life = VENOM_SPLASH_LIFE * f32(rl.GetRandomValue(60, 100)) / 100,
+		}
+		spawned += 1
+		if spawned >= VENOM_SPLASH_PER_HIT {
+			break
+		}
+	}
+}
+
+venom_splash_update :: proc(pool: []Spark, dt: f32) {
+	for &s in pool {
+		if s.life <= 0 {
+			continue
+		}
+		s.life -= dt
+		s.vel.y += VENOM_SPLASH_GRAVITY * dt
+		s.pos += s.vel * dt
+	}
+}
+
+// Splash droplets fade and shrink as their life runs out.
+venom_splash_draw :: proc(pool: []Spark) {
+	for s in pool {
+		if s.life <= 0 {
+			continue
+		}
+		t := clamp(s.life / VENOM_SPLASH_LIFE, 0, 1)
+		col := INSECT_VENOM_CORE_COLOR
+		col.a = u8(255 * t)
+		rl.DrawCircleV(s.pos, 0.8 + 1.2 * t, col)
+	}
+}
+
 Insect :: struct {
 	box:           rl.Rectangle, // collision box, in world pixels
 	home:          rl.Vector2, // spawn center; idle insects bob around it
@@ -73,6 +131,7 @@ Insect :: struct {
 	aggro:         bool,
 	fire_cooldown: f32, // > 0 while the trigger is locked out
 	venom:         [INSECT_MAX_VENOM]Bullet,
+	splash:        [INSECT_MAX_SPLASH]Spark, // droplets off globs striking tiles
 }
 
 // Textures are shared across every insect, so they live in one holder rather than
@@ -264,10 +323,12 @@ insect_fire :: proc(it: ^Insect, target: rl.Vector2) {
 	}
 }
 
-// Advance every live glob, retiring it when it strikes a solid tile or leaves the
-// map. Collision with the player is resolved separately (see insects_hit_player).
+// Advance every live glob, retiring it on a solid tile (with a splash of droplets
+// back off the surface) or silently off the map. Collision with the player is
+// resolved separately (see insects_hit_player).
 @(private = "file")
 insect_update_venom :: proc(it: ^Insect, tm: Tilemap, dt: f32) {
+	venom_splash_update(it.splash[:], dt)
 	map_w := tilemap_pixel_width(tm)
 	map_h := tilemap_pixel_height(tm)
 	for &b in it.venom {
@@ -279,6 +340,7 @@ insect_update_venom :: proc(it: ^Insect, tm: Tilemap, dt: f32) {
 		ty := int(math.floor(b.pos.y / f32(tm.tile_h)))
 		if tilemap_is_solid(tm, tx, ty) {
 			b.alive = false
+			venom_splash_spawn(it.splash[:], b.pos, b.vel)
 		} else if b.pos.x < 0 || b.pos.y < 0 || b.pos.x > map_w || b.pos.y > map_h {
 			b.alive = false
 		}
@@ -310,13 +372,15 @@ insects_hit_player :: proc(ins: []Insect, p: ^Player) {
 }
 
 insects_draw :: proc(ins: []Insect, assets: Insect_Assets) {
-	for it in ins {
-		// In-flight globs outlive the insect, so draw them even once it's inactive.
+	for &it in ins {
+		// In-flight globs and settling splash outlive the insect, so draw them even
+		// once it's inactive.
 		for b in it.venom {
 			if b.alive {
 				insect_draw_venom(b)
 			}
 		}
+		venom_splash_draw(it.splash[:])
 		if !it.active {
 			// The husk lingers only while the death burst is still playing.
 			if it.dying {

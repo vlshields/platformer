@@ -56,20 +56,32 @@ BOSS_HELL_SPIN :: 0.32 // radians the ring rotates each wave (the spiral)
 BOSS_VENOM_SPEED :: 90.0
 
 // Charged beam: a stationary wind-up (the punish window) then a venom lance fired
-// along the direction locked at the end of the charge.
+// along the direction locked at the end of the charge. The lance stops at the
+// first platform tile it hits (BOSS_BEAM_LEN is only the unobstructed maximum),
+// splashing venom off the surface while it grinds there.
 BOSS_BEAM_CHARGE :: 1.4 // stationary telegraph
 BOSS_BEAM_FIRE :: 0.8 // seconds the beam stays out
 BOSS_BEAM_LEN :: 1000.0
 BOSS_BEAM_WIDTH :: 12.0
 BOSS_BEAM_HALF :: BOSS_BEAM_WIDTH / 2
 BOSS_BEAM_TICK :: 0.20 // venom application interval while the player is in the beam
+BOSS_BEAM_STEP :: 4.0 // march granularity when clipping the beam against tiles, px
+BOSS_BEAM_SPLASH_INTERVAL :: 0.06 // splash emission pacing while the beam grinds a tile
+
+// Impact splash (the shared venom_splash_* droplets in enemy_insect.odin): thrown
+// off a platform tile when a glob or the live beam strikes it. The pool is sized
+// for a whole bullet-hell burst breaking on the terrain at once.
+BOSS_MAX_SPLASH :: 128
 
 // Venom pool (phase 2): a brief cast, then the platform under the player turns to
-// poison for a while, biting anyone who lingers on it.
-BOSS_POOL_CAST :: 0.6 // stationary wind-up before the pool forms
+// poison for a while, biting anyone who lingers on it. Unlike her other attacks it
+// runs on its own parallel track: she casts it while hovering, spraying, or
+// beaming, starting the moment phase 2 begins.
+BOSS_POOL_CAST :: 0.6 // wind-up (telegraphed on the target platform) before the pool forms
 BOSS_POOL_DURATION :: 4.5
 BOSS_POOL_RISE :: 12.0 // how far the puddle stands above the platform surface, px
 BOSS_POOL_TICK :: 0.5 // venom interval while the player stands in it
+BOSS_POOL_COOLDOWN :: 6.0 // placement-to-next-cast; leaves a short pool-free breather
 
 // Phase transition: the bar refills (she's invulnerable through it), then she
 // summons the brood.
@@ -82,7 +94,6 @@ Boss_State :: enum {
 	Bullet_Hell,
 	Beam_Charge, // stationary telegraph
 	Beam_Fire,
-	Pool_Cast, // stationary wind-up that drops a venom pool
 	Phase_Change, // HP bar regenerates between phases (invulnerable)
 	Summon, // brief pose while the brood is spawned
 }
@@ -113,10 +124,19 @@ Boss :: struct {
 	// Beam.
 	beam_dir:        rl.Vector2, // unit heading, locked when the beam fires
 	beam_tick:       f32, // counts down between venom bites while firing
-	// Venom pool.
+	beam_len:        f32, // current length, clipped against platform tiles
+	beam_hit:        bool, // true when the clip ended on a tile (not off-map)
+	beam_splash:     f32, // counts down between splash bursts while grinding a tile
+	// Impact splash droplets (globs and beam vs platform tiles).
+	splash:          [BOSS_MAX_SPLASH]Spark,
+	// Venom pool (phase 2, runs in parallel with the main state machine).
 	pool:            rl.Rectangle,
 	pool_t:          f32, // > 0 while a pool is live
 	pool_tick:       f32, // counts down between venom bites while stood in
+	pool_cast:       f32, // > 0 while the cast is winding up
+	pool_cooldown:   f32, // counts down to the next cast
+	pool_target:     rl.Rectangle, // platform footprint the telegraph tracks mid-cast
+	pool_target_ok:  bool, // false while the player is airborne over a gap
 }
 
 Boss_Assets :: struct {
@@ -207,7 +227,7 @@ boss_enter_state :: proc(b: ^Boss, s: Boss_State) {
 	case .Summon:
 		b.summon_pending = true
 		rl.PlaySound(sfx.enemy_boss)
-	case .Beam_Charge, .Pool_Cast:
+	case .Beam_Charge:
 		// Roar as the telegraphed wind-up begins (the player's cue to reposition).
 		rl.PlaySound(sfx.enemy_boss)
 	case .Hover, .Beam_Fire, .Phase_Change:
@@ -216,8 +236,9 @@ boss_enter_state :: proc(b: ^Boss, s: Boss_State) {
 }
 
 boss_update :: proc(b: ^Boss, p: ^Player, tm: Tilemap, dt: f32) {
-	// Globs and a live pool outlive the boss, so always tick them down.
+	// Globs, splash droplets, and a live pool outlive the boss, so always tick them.
 	boss_update_venom(b, tm, dt)
+	venom_splash_update(b.splash[:], dt)
 	if b.pool_t > 0 {
 		b.pool_t = max(0, b.pool_t - dt)
 	}
@@ -265,20 +286,23 @@ boss_update :: proc(b: ^Boss, p: ^Player, tm: Tilemap, dt: f32) {
 		dir := target - boss_center(b^)
 		mag := math.sqrt(dir.x * dir.x + dir.y * dir.y)
 		b.beam_dir = mag > 0.001 ? dir / mag : rl.Vector2{0, 1}
+		b.beam_len, b.beam_hit = boss_beam_clip(boss_center(b^), b.beam_dir, tm)
 		if b.state_time >= BOSS_BEAM_CHARGE {
 			boss_enter_state(b, .Beam_Fire) // beam_dir is now locked
 		}
 
 	case .Beam_Fire:
 		b.vel = {}
-		if b.state_time >= BOSS_BEAM_FIRE {
-			boss_enter_state(b, .Hover)
+		b.beam_len, b.beam_hit = boss_beam_clip(boss_center(b^), b.beam_dir, tm)
+		if b.beam_hit {
+			// The lance grinds against a platform: spray venom back off the surface.
+			b.beam_splash -= dt
+			if b.beam_splash <= 0 {
+				venom_splash_spawn(b.splash[:], boss_center(b^) + b.beam_dir * b.beam_len, b.beam_dir)
+				b.beam_splash = BOSS_BEAM_SPLASH_INTERVAL
+			}
 		}
-
-	case .Pool_Cast:
-		b.vel = {}
-		if b.state_time >= BOSS_POOL_CAST {
-			boss_place_pool(b, p^, tm)
+		if b.state_time >= BOSS_BEAM_FIRE {
 			boss_enter_state(b, .Hover)
 		}
 
@@ -299,19 +323,34 @@ boss_update :: proc(b: ^Boss, p: ^Player, tm: Tilemap, dt: f32) {
 			boss_enter_state(b, .Hover)
 		}
 	}
+
+	// The venom pool runs on its own track alongside the state machine, so it
+	// overlaps the spray and the beam. The cooldown starts at zero when phase 2
+	// flips, so the first cast begins immediately (during the summon pose).
+	if b.phase == 2 && b.state != .Phase_Change {
+		if b.pool_cast > 0 {
+			b.pool_cast -= dt
+			b.pool_target, b.pool_target_ok = boss_pool_footprint(p^, tm)
+			if b.pool_cast <= 0 {
+				boss_place_pool(b, p^, tm)
+				b.pool_cooldown = BOSS_POOL_COOLDOWN
+			}
+		} else {
+			b.pool_cooldown -= dt
+			if b.pool_cooldown <= 0 {
+				b.pool_cast = BOSS_POOL_CAST
+				rl.PlaySound(sfx.enemy_boss)
+			}
+		}
+	}
 }
 
-// Phase 1 alternates the spray and the beam; phase 2 folds in the venom pool.
+// Both phases alternate the spray and the beam; phase 2's venom pool doesn't sit
+// in this rotation -- it fires on its own parallel track (see boss_update).
 @(private = "file")
 boss_pick_attack :: proc(b: ^Boss) -> Boss_State {
-	phase1 := [?]Boss_State{.Bullet_Hell, .Beam_Charge}
-	phase2 := [?]Boss_State{.Bullet_Hell, .Beam_Charge, .Pool_Cast}
-	attack: Boss_State
-	if b.phase == 1 {
-		attack = phase1[b.next_attack % len(phase1)]
-	} else {
-		attack = phase2[b.next_attack % len(phase2)]
-	}
+	attacks := [?]Boss_State{.Bullet_Hell, .Beam_Charge}
+	attack := attacks[b.next_attack % len(attacks)]
 	b.next_attack += 1
 	return attack
 }
@@ -362,15 +401,15 @@ boss_add_venom :: proc(b: ^Boss, pos, vel: rl.Vector2) {
 	}
 }
 
-// Flood the platform the player is standing on. Find the contiguous run of solid
-// surface tiles under their feet and lay a venom puddle across it.
+// The venom pool's footprint: the contiguous run of solid surface tiles under the
+// player's feet. ok is false while they're airborne over a gap (the cast whiffs).
 @(private = "file")
-boss_place_pool :: proc(b: ^Boss, p: Player, tm: Tilemap) {
+boss_pool_footprint :: proc(p: Player, tm: Tilemap) -> (rect: rl.Rectangle, ok: bool) {
 	feet_y := p.box.y + p.box.height + 1
 	row := int(feet_y / f32(tm.tile_h))
 	col := int((p.box.x + p.box.width / 2) / f32(tm.tile_w))
 	if !tilemap_is_solid(tm, col, row) {
-		return // airborne over a gap: the cast whiffs
+		return
 	}
 	c0 := col
 	for tilemap_is_solid(tm, c0 - 1, row) {
@@ -381,18 +420,30 @@ boss_place_pool :: proc(b: ^Boss, p: Player, tm: Tilemap) {
 		c1 += 1
 	}
 	surface_y := f32(row * tm.tile_h)
-	b.pool = {
+	rect = {
 		f32(c0 * tm.tile_w),
 		surface_y - BOSS_POOL_RISE,
 		f32((c1 - c0 + 1) * tm.tile_w),
 		BOSS_POOL_RISE,
 	}
+	return rect, true
+}
+
+// Flood the platform the player is standing on with a venom puddle.
+@(private = "file")
+boss_place_pool :: proc(b: ^Boss, p: Player, tm: Tilemap) {
+	rect, ok := boss_pool_footprint(p, tm)
+	if !ok {
+		return // airborne over a gap: the cast whiffs
+	}
+	b.pool = rect
 	b.pool_t = BOSS_POOL_DURATION
 	b.pool_tick = 0
 }
 
-// Advance every live glob, retiring it on a solid tile or off the map. Reflected
-// globs (bounced by a Daring Dash) keep flying; player.odin resolves their hits.
+// Advance every live glob, retiring it on a solid tile (with a splash of droplets
+// back off the surface) or silently off the map. Reflected globs (bounced by a
+// Daring Dash) keep flying; player.odin resolves their hits.
 @(private = "file")
 boss_update_venom :: proc(b: ^Boss, tm: Tilemap, dt: f32) {
 	map_w := tilemap_pixel_width(tm)
@@ -406,10 +457,28 @@ boss_update_venom :: proc(b: ^Boss, tm: Tilemap, dt: f32) {
 		ty := int(math.floor(v.pos.y / f32(tm.tile_h)))
 		if tilemap_is_solid(tm, tx, ty) {
 			v.alive = false
+			venom_splash_spawn(b.splash[:], v.pos, v.vel)
 		} else if v.pos.x < 0 || v.pos.y < 0 || v.pos.x > map_w || v.pos.y > map_h {
 			v.alive = false
 		}
 	}
+}
+
+// March along the beam's heading until it buries into a solid tile, returning the
+// clipped length. hit is false when it ran its full length unobstructed.
+@(private = "file")
+boss_beam_clip :: proc(origin, dir: rl.Vector2, tm: Tilemap) -> (length: f32, hit: bool) {
+	length = BOSS_BEAM_STEP
+	for length < BOSS_BEAM_LEN {
+		pt := origin + dir * length
+		tx := int(math.floor(pt.x / f32(tm.tile_w)))
+		ty := int(math.floor(pt.y / f32(tm.tile_h)))
+		if tilemap_is_solid(tm, tx, ty) {
+			return length, true
+		}
+		length += BOSS_BEAM_STEP
+	}
+	return BOSS_BEAM_LEN, false
 }
 
 // Resolve the boss's offense against the player: venom globs on contact, the live
@@ -435,7 +504,7 @@ boss_hit_player :: proc(b: ^Boss, p: ^Player, dt: f32) {
 	if b.active && b.state == .Beam_Fire {
 		b.beam_tick = max(0, b.beam_tick - dt)
 		a := boss_center(b^)
-		end := a + b.beam_dir * BOSS_BEAM_LEN
+		end := a + b.beam_dir * b.beam_len
 		if seg_hits_rect(a, end, p.box, BOSS_BEAM_HALF) && b.beam_tick <= 0 {
 			player_hit_by_venom(p)
 			b.beam_tick = BOSS_BEAM_TICK
@@ -474,19 +543,27 @@ seg_hits_rect :: proc(a, c: rl.Vector2, rect: rl.Rectangle, pad: f32) -> bool {
 }
 
 boss_draw :: proc(b: Boss, assets: Boss_Assets) {
+	// Local copy: the by-value parameter's array isn't addressable for slicing.
+	splash := b.splash
 	if !b.active && !b.dying {
-		// Globs may still be settling after a kill; draw the live ones, nothing else.
+		// Globs and splash may still be settling after a kill; draw those, nothing else.
 		for v in b.venom {
 			if v.alive {
 				boss_draw_venom(v)
 			}
 		}
+		venom_splash_draw(splash[:])
 		return
 	}
 
-	// Pool sits on the platform, under everything.
+	// Pool sits on the platform, under everything. While a cast winds up, its
+	// telegraph pulses on the platform it's tracking (she keeps moving, so this
+	// outline is the player's warning).
 	if b.pool_t > 0 {
 		boss_draw_pool(b)
+	}
+	if b.active && b.pool_cast > 0 && b.pool_target_ok {
+		boss_draw_pool_telegraph(b)
 	}
 
 	for v in b.venom {
@@ -494,6 +571,7 @@ boss_draw :: proc(b: Boss, assets: Boss_Assets) {
 			boss_draw_venom(v)
 		}
 	}
+	venom_splash_draw(splash[:])
 
 	// Slain: the death clip plays her bursting into husk debris that dissolves to
 	// nothing (the sheet fades itself out; no tint needed). Its cells are wider than
@@ -562,7 +640,7 @@ boss_draw_venom :: proc(v: Bullet) {
 @(private = "file")
 boss_draw_beam_charge :: proc(b: Boss) {
 	a := boss_center(b)
-	end := a + b.beam_dir * BOSS_BEAM_LEN
+	end := a + b.beam_dir * b.beam_len
 	pulse := 0.5 + 0.5 * math.sin(b.state_time * 22)
 	col := INSECT_VENOM_GLOW_COLOR
 	col.a = u8(60 + 120 * pulse)
@@ -576,9 +654,19 @@ boss_draw_beam_charge :: proc(b: Boss) {
 @(private = "file")
 boss_draw_beam :: proc(b: Boss) {
 	a := boss_center(b)
-	end := a + b.beam_dir * BOSS_BEAM_LEN
+	end := a + b.beam_dir * b.beam_len
 	rl.DrawLineEx(a, end, BOSS_BEAM_WIDTH, INSECT_VENOM_GLOW_COLOR)
 	rl.DrawLineEx(a, end, BOSS_BEAM_WIDTH * 0.45, INSECT_VENOM_CORE_COLOR)
+}
+
+// The cast telegraph: a pulsing outline over the platform the pool will flood,
+// mirroring the beam's pulsing aim line.
+@(private = "file")
+boss_draw_pool_telegraph :: proc(b: Boss) {
+	pulse := 0.5 + 0.5 * math.sin((BOSS_POOL_CAST - b.pool_cast) * 22)
+	col := INSECT_VENOM_GLOW_COLOR
+	col.a = u8(60 + 120 * pulse)
+	rl.DrawRectangleLinesEx(b.pool_target, 1, col)
 }
 
 // The venom pool: a translucent puddle on the platform that fades as it expires,
