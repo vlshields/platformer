@@ -436,8 +436,10 @@ pause_menu_draw :: proc() {
 
 // The death screen reuses the menu-button style over a darkened freeze-frame of
 // the world. Like the pause overlay it lives inside Playing (via g.game_over), so
-// the run isn't torn down until the player picks an option here.
-game_over_menu_items := [2]cstring{"Quit to Title", "Quit Game"}
+// the run isn't torn down until the player picks an option here. Restarting is
+// menu-only by design -- there is deliberately no key/button shortcut for it, so
+// a stray press can never throw away a death screen the player meant to read.
+game_over_menu_items := [3]cstring{"Restart", "Quit to Title", "Quit Game"}
 
 game_over_menu_item_rect :: proc(i: int) -> rl.Rectangle {
 	sw := f32(rl.GetScreenWidth())
@@ -482,14 +484,18 @@ game_over_menu_update :: proc() {
 game_over_menu_activate :: proc(i: int) {
 	switch i {
 	case 0:
+		// Start the next run immediately: wipe progress and drop back into the base
+		// hub without leaving Playing (restart_game clears g.game_over via load_level).
+		restart_game()
+	case 1:
 		// Abandon the run and return to the title; restart_game wipes progress and
-		// reloads level 1 so a later Play starts clean.
+		// reloads the base so a later Play starts clean.
 		g.game_over = false
 		restart_game()
 		g.screen = .Main_Menu
 		g.menu_sel = 0
 		g.menu_intro_t = 0
-	case 1:
+	case 2:
 		quit_game()
 	}
 }
@@ -636,7 +642,7 @@ PAD_DIR :: "assets/sprites/input_prompts/Gamepad/"
 // Build the controls table, mirroring the mappings in input.odin. Textures are
 // freed in controls_destroy.
 controls_load :: proc() -> []Control_Row {
-	rows := make([]Control_Row, 9)
+	rows := make([]Control_Row, 8)
 	rows[0] = {
 		"Move",
 		rl.LoadTexture(KB_DIR + "keyboard_a.png"),
@@ -659,12 +665,6 @@ controls_load :: proc() -> []Control_Row {
 		rl.LoadTexture(KB_DIR + "keyboard_q.png"),
 		{},
 		rl.LoadTexture(PAD_DIR + "xbox_button_back.png"),
-	}
-	rows[8] = {
-		"Restart (on death)",
-		rl.LoadTexture(KB_DIR + "keyboard_r.png"),
-		{},
-		rl.LoadTexture(PAD_DIR + "xbox_button_start.png"),
 	}
 	return rows
 }

@@ -358,7 +358,6 @@ mouse_kb_input_active :: proc() -> bool {
 		rl.IsKeyDown(.S) ||
 		rl.IsKeyDown(.LEFT_SHIFT) ||
 		rl.IsKeyDown(.RIGHT_SHIFT) ||
-		rl.IsKeyDown(.R) ||
 		rl.IsKeyDown(.Q) ||
 		rl.IsKeyDown(.E) ||
 		rl.IsKeyDown(.ENTER) ||
