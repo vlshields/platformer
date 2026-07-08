@@ -101,10 +101,9 @@ main_menu_update :: proc(dt: f32) {
 main_menu_activate :: proc(i: int) {
 	switch i {
 	case 0:
-		// Play doesn't cut straight to the world -- it starts the outro; the switch
-		// to .Playing happens in main_menu_update once the veil is fully black.
-		g.menu_outro = true
-		g.menu_outro_t = 0
+		// Play detours through the name-entry screen; confirming there hands back
+		// to the title with the outro running (see name_entry_finish).
+		g.screen = .Name_Entry
 	case 1:
 		g.menu_return_screen = .Main_Menu
 		g.screen = .Controls
@@ -186,6 +185,145 @@ main_menu_draw :: proc() {
 
 	draw_prompt_hint(
 		{{&g.menu_prompts.nav_v, "Move"}, {&g.menu_prompts.confirm, "Select"}},
+	)
+	draw_cursor()
+}
+
+// --- name entry screen ---------------------------------------------------------
+
+// Shown between Play and the run: the player types a hero name for this session
+// (nothing is persisted). Enter, the pad's A, or the Begin button confirms; an
+// empty box falls back to the default. Esc backs out to the title. Confirming
+// doesn't start the run directly -- it returns to the main menu with the Play
+// outro already running, so the existing swing-out/fade hand-off is reused.
+
+NAME_MAX_LEN :: 12
+NAME_DEFAULT :: "HERO"
+
+name_entry_box_rect :: proc() -> rl.Rectangle {
+	sw := f32(rl.GetScreenWidth())
+	sh := f32(rl.GetScreenHeight())
+	return {sw / 2 - MENU_BTN_W / 2, sh * 0.42, MENU_BTN_W, MENU_BTN_H}
+}
+
+name_entry_begin_rect :: proc() -> rl.Rectangle {
+	box := name_entry_box_rect()
+	return {box.x, box.y + MENU_BTN_H + MENU_BTN_GAP * 2.5, MENU_BTN_W, MENU_BTN_H}
+}
+
+name_entry_update :: proc(dt: f32) {
+	g.menu_time += dt // the backdrop keeps drifting behind the box
+
+	// Drain this frame's typed characters into the name. Printable ASCII only, and
+	// input past the cap is dropped rather than scrolling the box.
+	for {
+		ch := rl.GetCharPressed()
+		if ch == 0 {
+			break
+		}
+		if ch >= 32 && ch < 127 && g.name_len < NAME_MAX_LEN {
+			g.name_buf[g.name_len] = u8(ch)
+			g.name_len += 1
+			g.name_buf[g.name_len] = 0
+		}
+	}
+	// Backspace deletes, repeating while held so clearing a name isn't a tap-fest.
+	if (rl.IsKeyPressed(.BACKSPACE) || rl.IsKeyPressedRepeat(.BACKSPACE)) && g.name_len > 0 {
+		g.name_len -= 1
+		g.name_buf[g.name_len] = 0
+	}
+
+	if input_menu_back() {
+		g.screen = .Main_Menu
+		return
+	}
+
+	// Confirm on Enter or the pad's A. input_menu_confirm isn't used here: it also
+	// answers to Space, which has to stay typeable inside the name.
+	confirm := rl.IsKeyPressed(.ENTER) || rl.IsGamepadButtonPressed(GAMEPAD_ID, .RIGHT_FACE_DOWN)
+	if input.device == .Mouse_Keyboard {
+		m := rl.GetMousePosition()
+		if rl.CheckCollisionPointRec(m, name_entry_begin_rect()) && rl.IsMouseButtonPressed(.LEFT) {
+			confirm = true
+		}
+	}
+	if confirm {
+		rl.PlaySound(sfx.ui_confirm)
+		name_entry_finish()
+	}
+}
+
+name_entry_finish :: proc() {
+	// Trim trailing spaces so " " can't sneak through as a name; an empty (or
+	// all-space) box falls back to the default.
+	for g.name_len > 0 && g.name_buf[g.name_len - 1] == ' ' {
+		g.name_len -= 1
+		g.name_buf[g.name_len] = 0
+	}
+	if g.name_len == 0 {
+		copy(g.name_buf[:], NAME_DEFAULT)
+		g.name_len = len(NAME_DEFAULT)
+		g.name_buf[g.name_len] = 0
+	}
+	g.screen = .Main_Menu
+	g.menu_outro = true
+	g.menu_outro_t = 0
+}
+
+name_entry_draw :: proc() {
+	sw := rl.GetScreenWidth()
+	sh := rl.GetScreenHeight()
+
+	// Same drifting boss-arena backdrop as the title, so the detour reads as part
+	// of the same scene.
+	scene_cam := rl.Camera2D {
+		target = {g.menu_time * MENU_PBG_SPEED, 0},
+		zoom   = 1,
+	}
+	parallax_draw(g.menu_tilemap, scene_cam)
+
+	title: cstring = "NAME YOUR HERO"
+	tsize: i32 = 64
+	tw := rl.MeasureText(title, tsize)
+	tx := sw / 2 - tw / 2
+	ty := i32(f32(sh) * 0.42) - tsize - 48
+	rl.DrawText(title, tx + 3, ty + 3, tsize, {0, 0, 0, 160}) // drop shadow
+	rl.DrawText(title, tx, ty, tsize, MENU_TITLE_GREEN)
+
+	// The text box: menu-button styling with the accent frame, always "selected".
+	box := name_entry_box_rect()
+	rl.DrawRectangleRec(box, {24, 30, 44, 235})
+	rl.DrawRectangleLinesEx(box, 3, MENU_ACCENT)
+
+	fsize: i32 = 28
+	cy := i32(box.y + box.height / 2) - fsize / 2
+	if g.name_len > 0 {
+		name := cstring(&g.name_buf[0])
+		nw := rl.MeasureText(name, fsize)
+		nx := i32(box.x + box.width / 2) - nw / 2
+		rl.DrawText(name, nx, cy, fsize, {255, 245, 220, 255})
+		// Blinking caret after the text while there's room to keep typing.
+		if g.name_len < NAME_MAX_LEN && int(g.menu_time * 2) % 2 == 0 {
+			rl.DrawRectangle(nx + nw + 5, cy, 3, fsize, MENU_ACCENT)
+		}
+	} else {
+		// Empty box: ghost of the default name the run will fall back to.
+		nw := rl.MeasureText(NAME_DEFAULT, fsize)
+		nx := i32(box.x + box.width / 2) - nw / 2
+		rl.DrawText(NAME_DEFAULT, nx, cy, fsize, {200, 210, 225, 90})
+		if int(g.menu_time * 2) % 2 == 0 {
+			rl.DrawRectangle(nx - 8, cy, 3, fsize, MENU_ACCENT)
+		}
+	}
+
+	// Character budget, tucked under the box.
+	counter := rl.TextFormat("%d / %d", i32(g.name_len), i32(NAME_MAX_LEN))
+	rl.DrawText(counter, i32(box.x + box.width) - rl.MeasureText(counter, 16), i32(box.y + box.height) + 8, 16, {150, 165, 190, 255})
+
+	draw_menu_button(name_entry_begin_rect(), "Begin", true)
+
+	draw_prompt_hint(
+		{{&g.menu_prompts.confirm, "Begin"}, {&g.menu_prompts.back, "Back"}},
 	)
 	draw_cursor()
 }
@@ -498,7 +636,7 @@ PAD_DIR :: "assets/sprites/input_prompts/Gamepad/"
 // Build the controls table, mirroring the mappings in input.odin. Textures are
 // freed in controls_destroy.
 controls_load :: proc() -> []Control_Row {
-	rows := make([]Control_Row, 8)
+	rows := make([]Control_Row, 9)
 	rows[0] = {
 		"Move",
 		rl.LoadTexture(KB_DIR + "keyboard_a.png"),
@@ -511,12 +649,18 @@ controls_load :: proc() -> []Control_Row {
 	rows[4] = {"Jump", rl.LoadTexture(KB_DIR + "keyboard_space.png"), {}, rl.LoadTexture(PAD_DIR + "xbox_button_a.png")}
 	rows[5] = {"Dash", rl.LoadTexture(KB_DIR + "keyboard_shift.png"), {}, rl.LoadTexture(PAD_DIR + "xbox_button_b.png")}
 	rows[6] = {
+		"Talk",
+		rl.LoadTexture(KB_DIR + "keyboard_e.png"),
+		{},
+		rl.LoadTexture(PAD_DIR + "xbox_button_x.png"),
+	}
+	rows[7] = {
 		"Upgrade Menu",
 		rl.LoadTexture(KB_DIR + "keyboard_q.png"),
 		{},
 		rl.LoadTexture(PAD_DIR + "xbox_button_back.png"),
 	}
-	rows[7] = {
+	rows[8] = {
 		"Restart (on death)",
 		rl.LoadTexture(KB_DIR + "keyboard_r.png"),
 		{},

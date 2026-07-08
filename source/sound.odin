@@ -23,6 +23,8 @@ Sounds :: struct {
 	weelbot_fire:    rl.Sound, // a weelbot looses a laser bolt
 	flybot_aggro:    rl.Sound, // a flybot (insect) first spots the player
 	game_over:       rl.Sound, // the player dies and the run ends
+	vermus:          rl.Sound, // Vermus voice blip, fired per dialogue line
+	vermus2:         rl.Sound, // his second take; the two alternate line to line
 	ui_nav:          rl.Sound, // menu highlight moves to another item
 	ui_confirm:      rl.Sound, // a menu item is selected / confirmed
 	ui_back:         rl.Sound, // backing out of a menu / closing the pause overlay
@@ -45,6 +47,8 @@ sound_init :: proc() {
 	sfx.weelbot_fire = rl.LoadSound("assets/audio/sfx/enemy_weelbot_attack.wav")
 	sfx.flybot_aggro = rl.LoadSound("assets/audio/sfx/enemy_flybots_agroed.wav")
 	sfx.game_over = rl.LoadSound("assets/audio/sfx/game_over.wav")
+	sfx.vermus = rl.LoadSound("assets/audio/sfx/vermus.wav")
+	sfx.vermus2 = rl.LoadSound("assets/audio/sfx/vermus2.wav")
 	sfx.ui_nav = rl.LoadSound("assets/audio/sfx/ui_navigation.wav")
 	sfx.ui_confirm = rl.LoadSound("assets/audio/sfx/ui_confirm.wav")
 	sfx.ui_back = rl.LoadSound("assets/audio/sfx/ui_back.wav")
@@ -67,6 +71,8 @@ sound_set_volume :: proc(v: f32) {
 	rl.SetSoundVolume(sfx.weelbot_fire, v)
 	rl.SetSoundVolume(sfx.flybot_aggro, v)
 	rl.SetSoundVolume(sfx.game_over, v)
+	rl.SetSoundVolume(sfx.vermus, v)
+	rl.SetSoundVolume(sfx.vermus2, v)
 	rl.SetSoundVolume(sfx.ui_nav, v)
 	rl.SetSoundVolume(sfx.ui_confirm, v)
 	rl.SetSoundVolume(sfx.ui_back, v)
@@ -87,6 +93,8 @@ sound_shutdown :: proc() {
 	rl.UnloadSound(sfx.weelbot_fire)
 	rl.UnloadSound(sfx.flybot_aggro)
 	rl.UnloadSound(sfx.game_over)
+	rl.UnloadSound(sfx.vermus)
+	rl.UnloadSound(sfx.vermus2)
 	rl.UnloadSound(sfx.ui_nav)
 	rl.UnloadSound(sfx.ui_confirm)
 	rl.UnloadSound(sfx.ui_back)

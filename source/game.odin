@@ -48,6 +48,7 @@ void main() {
 // value so the game boots to the title.
 Game_Screen :: enum {
 	Main_Menu,
+	Name_Entry,
 	Controls,
 	Options,
 	Playing,
@@ -62,6 +63,10 @@ Game :: struct {
 	paused:           bool, // pause overlay is up over a frozen Playing world
 	menu_return_screen: Game_Screen, // where Controls/Options back out to (title vs. pause)
 	options_sel:      int, // highlighted row on the options screen
+	// Hero name, chosen on the name-entry screen after Play. NUL-terminated so it
+	// reads directly as a cstring. Session-only: it survives runs but not a relaunch.
+	name_buf:         [NAME_MAX_LEN + 1]u8,
+	name_len:         int,
 	control_rows:     []Control_Row, // input-glyph table for the controls screen
 	menu_prompts:     Menu_Prompts, // device-specific glyphs shown in menu hint lines
 	game_over:        bool,
@@ -82,6 +87,7 @@ Game :: struct {
 	insect_assets:    Insect_Assets,
 	npcs:             []Npc,
 	npc_assets:       Npc_Assets,
+	dialogue:         Dialogue, // conversation scenes; the world freezes while a box is up
 	camera:           rl.Camera2D,
 	boss_fight_active: bool, // set when the player trips the arena trigger; seals the room
 	boss:             Boss,
@@ -186,6 +192,7 @@ init :: proc() {
 
 	g.control_rows = controls_load()
 	g.menu_prompts = menu_prompts_load()
+	dialogue_init(&g.dialogue)
 
 	// The tutorial lives on level 1; it kicks off the first time the player enters
 	// it from the base (see load_level). Only the glyphs load up front.
@@ -278,6 +285,8 @@ update :: proc() {
 	switch g.screen {
 	case .Main_Menu:
 		main_menu_update(dt)
+	case .Name_Entry:
+		name_entry_update(dt)
 	case .Controls:
 		controls_update()
 	case .Options:
@@ -291,6 +300,8 @@ update :: proc() {
 	switch g.screen {
 	case .Main_Menu:
 		main_menu_draw()
+	case .Name_Entry:
+		name_entry_draw()
 	case .Controls:
 		controls_draw()
 	case .Options:
@@ -322,6 +333,10 @@ playing_update :: proc(dt: f32) {
 		game_over_menu_update()
 	} else if g.paused {
 		pause_menu_update()
+	} else if g.dialogue.active {
+		// A dialogue box freezes the world like the other overlays; only the box
+		// itself advances.
+		dialogue_update(&g.dialogue, dt)
 	} else {
 		// Esc / Start freezes the world and raises the pause overlay; the world stays
 		// drawn underneath so it reads as an in-place pause, not a screen change.
@@ -386,6 +401,9 @@ playing_draw :: proc() {
 		game_over_menu_draw()
 	} else if g.paused {
 		pause_menu_draw()
+	} else if g.dialogue.active {
+		dialogue_draw(&g.dialogue)
+		draw_cursor()
 	} else {
 		tutorial_draw() // first-run input prompts, only over the live (unpaused) world
 		draw_cursor()
@@ -436,6 +454,15 @@ update_world :: proc(dt: f32) {
 	}
 	player_update(&g.player, g.tilemap, g.hellbots, g.weelbots, g.insects, &g.boss, g.camera, dt)
 	npcs_update(g.npcs, dt)
+
+	// Talking to an NPC: an interact press inside a talk range opens the scene the
+	// dialogue file keys to interaction. Bail out so the world freezes under the
+	// box from this frame on (see playing_update).
+	if input_interact_pressed() && npc_player_in_talk_range(g.npcs, g.player.box) {
+		if dialogue_start_interact(&g.dialogue) {
+			return
+		}
+	}
 
 	// Stepping into an exit zone warps to the linked level; everything below
 	// operates on this frame's (about-to-be-discarded) world, so bail out first.
@@ -522,6 +549,7 @@ update_world :: proc(dt: f32) {
 // timer sits at zero until they step out into level1 again.
 restart_game :: proc() {
 	g.run_time = 0
+	g.dialogue.first_run = false // any restarted run is past the first; "first_run" scenes retire
 	g.enemies_killed = 0
 	g.victory = false
 	g.boss_defeated = false
@@ -816,6 +844,7 @@ shutdown :: proc() {
 	rl.UnloadTexture(g.upgrade_prompt_kb)
 	controls_destroy(g.control_rows)
 	menu_prompts_destroy(g.menu_prompts)
+	dialogue_destroy(&g.dialogue)
 	tutorial_glyphs_destroy(g.tutorial.glyphs)
 	tilemap_destroy(&g.tilemap)
 	tilemap_destroy(&g.menu_tilemap)

@@ -135,6 +135,29 @@ input_pause_pressed :: proc() -> bool {
 	return rl.IsKeyPressed(.ESCAPE) || rl.IsGamepadButtonPressed(GAMEPAD_ID, .MIDDLE_RIGHT)
 }
 
+// Interact edge: talk to an NPC the player is standing next to. E, or the
+// gamepad's left face button of the right cluster (X / square).
+input_interact_pressed :: proc() -> bool {
+	if rl.IsKeyPressed(.E) {
+		return true
+	}
+	return rl.IsGamepadButtonPressed(GAMEPAD_ID, .RIGHT_FACE_LEFT)
+}
+
+// Advance edge for an open dialogue box: complete the reveal / step to the next
+// line. The interact button again, plus the menu confirm faces -- but read raw
+// (no ui_confirm click) so paging through a conversation stays quiet under the
+// voice blips.
+input_dialogue_advance :: proc() -> bool {
+	return(
+		rl.IsKeyPressed(.E) ||
+		rl.IsKeyPressed(.ENTER) ||
+		rl.IsKeyPressed(.SPACE) ||
+		rl.IsGamepadButtonPressed(GAMEPAD_ID, .RIGHT_FACE_DOWN) ||
+		rl.IsGamepadButtonPressed(GAMEPAD_ID, .RIGHT_FACE_LEFT) \
+	)
+}
+
 // --- menu navigation (used by the upgrade choice screen) ---------------------
 //
 // Each of these is read once per frame by whichever menu is active, so they double
@@ -337,6 +360,7 @@ mouse_kb_input_active :: proc() -> bool {
 		rl.IsKeyDown(.RIGHT_SHIFT) ||
 		rl.IsKeyDown(.R) ||
 		rl.IsKeyDown(.Q) ||
+		rl.IsKeyDown(.E) ||
 		rl.IsKeyDown(.ENTER) ||
 		rl.IsKeyDown(.ESCAPE) \
 	)
