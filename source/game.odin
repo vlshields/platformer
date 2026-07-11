@@ -92,6 +92,11 @@ Game :: struct {
 	boss_fight_active: bool, // set when the player trips the arena trigger; seals the room
 	boss:             Boss,
 	boss_assets:      Boss_Assets,
+	// Screenshake: a random jitter on the camera target, decaying over its window.
+	// Re-arming every frame (see the boss spawn rumble) sustains it instead.
+	shake_t:          f32, // seconds left
+	shake_dur:        f32, // full window, for the falloff curve
+	shake_mag:        f32, // peak amplitude, world px
 	poison_shader:    rl.Shader, // shared green pulse drawn over any poisoned entity
 	poison_loc:       i32, // location of the poison shader's `poison` uniform
 	// Upgrade choice screen: once total Hol crosses the milestone an "Upgrade
@@ -238,6 +243,9 @@ load_level :: proc(name: string) {
 	g.exit_hint_t = 0
 	g.boss_fight_active = false // fresh tilemap restores the gate; the room re-arms
 	boss_deactivate(&g.boss)
+	// The theme pauses under the boss's spawn cinematic; if the run ended (or was
+	// restarted) mid-cinematic, this room load is where it comes back.
+	rl.ResumeMusicStream(g.music)
 	// The input tutorial runs over level 1 only, the first time the player enters it;
 	// moving to any other room clears whatever prompt is up.
 	if name == "level1" && !g.tutorial_played {
@@ -249,12 +257,15 @@ load_level :: proc(name: string) {
 }
 
 // Begin the bossroom1 fight: drop the stepping-stone gate behind the player so they
-// can't retreat off the arena tower, and wake Levera at her spawn.
+// can't retreat off the arena tower, and wake Levera at her spawn. Her entrance is
+// a cinematic (see Boss_State.Spawn): the theme cuts out under the spawn sfx and
+// only returns when she finishes materializing (or the run leaves the room).
 start_boss_fight :: proc() {
 	g.boss_fight_active = true
 	tilemap_set_layer_hidden(&g.tilemap, "boss_gate", true)
 	if g.tilemap.has_boss {
 		boss_spawn(&g.boss, g.tilemap.boss_spawn)
+		rl.PauseMusicStream(g.music)
 	}
 }
 
@@ -322,6 +333,10 @@ playing_update :: proc(dt: f32) {
 	if g.play_fade_t > 0 {
 		g.play_fade_t -= dt
 	}
+
+	// Shake decays even while the world is frozen (pause/menus), so a shake caught
+	// under an overlay settles out rather than jittering a static scene.
+	g.shake_t = max(g.shake_t - dt, 0)
 
 	// The world freezes for the upgrade choice and the game-over screen; otherwise
 	// it advances, and crossing the Hol milestone opens the (one-time) upgrade offer.
@@ -500,6 +515,18 @@ update_world :: proc(dt: f32) {
 	// flag the moment the brood should appear.
 	if boss_is_engaged(&g.boss) {
 		boss_update(&g.boss, &g.player, g.tilemap, dt)
+		// Spawn cinematic: a rumble that builds as she materializes (re-armed every
+		// frame so it sustains), capped by a hard kick as the fight proper begins
+		// and the theme comes back.
+		if g.boss.active && g.boss.state == .Spawn {
+			p := clamp(g.boss.state_time / BOSS_SPAWN_DUR, 0, 1)
+			screen_shake(BOSS_SPAWN_RUMBLE * (0.3 + 0.7 * p), 0.1)
+		}
+		if g.boss.spawn_finished {
+			g.boss.spawn_finished = false
+			rl.ResumeMusicStream(g.music)
+			screen_shake(BOSS_SPAWN_KICK, BOSS_SPAWN_KICK_DUR)
+		}
 		if g.boss.summon_pending {
 			boss_summon_flybots()
 			g.boss.summon_pending = false
@@ -650,15 +677,26 @@ draw_hud :: proc() {
 		hw := rl.MeasureText(hint, hsize)
 		hx := (i32(rl.GetScreenWidth()) - hw) / 2
 		hy2 := i32(rl.GetScreenHeight()) - hsize - 48
+		// Semi-transparent backing panel so the hint reads against a busy world;
+		// it fades with the text.
+		pad: i32 = 12
+		panel := rl.Rectangle{f32(hx - pad), f32(hy2 - pad + 2), f32(hw + pad * 2), f32(hsize + pad * 2 - 4)}
+		rl.DrawRectangleRounded(panel, 0.4, 8, {8, 8, 14, u8(f32(alpha) * 0.72)})
+		rl.DrawRectangleRoundedLinesEx(panel, 0.4, 8, 2, {255, 120, 90, u8(f32(alpha) * 0.8)})
 		rl.DrawText(hint, hx + 2, hy2 + 2, hsize, {0, 0, 0, alpha / 2})
 		rl.DrawText(hint, hx, hy2, hsize, {255, 120, 90, alpha})
 	}
 }
 
+BOSS_HUD_INTRO_DELAY :: 0.5 // spawn-cinematic seconds before the name/bar swing in
+BOSS_HUD_FILL_DUR :: 1.8 // seconds the bar takes to fill at the cinematic's tail
+
 // Levera's name and HP bar, centered along the top of the screen for the duration
 // of the fight. The bar tracks her health (and visibly refills during the phase-1
 // to phase-2 transition); the fill warms from green toward red in phase 2 to mark
-// the escalation.
+// the escalation. During the spawn cinematic the name and empty bar swing in from
+// opposite sides on the title menu's curve, and the bar fills as she finishes
+// materializing, landing full exactly as the fight begins.
 draw_boss_hud :: proc() {
 	sw := rl.GetScreenWidth()
 	bw: i32 = 460 // bar width
@@ -666,14 +704,24 @@ draw_boss_hud :: proc() {
 	x := sw / 2 - bw / 2
 	y: i32 = 40
 
+	frac := clamp(f32(g.boss.hp) / BOSS_MAX_HP, 0, 1)
+	name_dx, bar_dx: f32
+	if g.boss.active && g.boss.state == .Spawn {
+		t := g.boss.state_time - BOSS_HUD_INTRO_DELAY
+		name_dx = swing_in_offset(t, MENU_INTRO_DUR, true)
+		bar_dx = swing_in_offset(t - MENU_INTRO_STAGGER, MENU_INTRO_DUR, false)
+		fill_start :: BOSS_SPAWN_DUR - BOSS_HUD_FILL_DUR
+		frac = clamp((g.boss.state_time - fill_start) / BOSS_HUD_FILL_DUR, 0, 1)
+	}
+	x += i32(bar_dx)
+
 	// Name, centered above the bar.
 	name: cstring = BOSS_NAME
 	nsize: i32 = 22
 	nw := rl.MeasureText(name, nsize)
-	rl.DrawText(name, sw / 2 - nw / 2, y - nsize - 4, nsize, {235, 225, 245, 255})
+	rl.DrawText(name, sw / 2 - nw / 2 + i32(name_dx), y - nsize - 4, nsize, {235, 225, 245, 255})
 
 	// Bar frame and fill.
-	frac := clamp(f32(g.boss.hp) / BOSS_MAX_HP, 0, 1)
 	rl.DrawRectangle(x - 3, y - 3, bw + 6, bh + 6, {0, 0, 0, 180})
 	rl.DrawRectangle(x, y, bw, bh, {40, 30, 45, 255})
 	fill := g.boss.phase >= 2 ? rl.Color{210, 70, 90, 255} : rl.Color{150, 200, 70, 255}
@@ -777,6 +825,19 @@ draw_stun_marker :: proc(box: rl.Rectangle, elapsed: f32) {
 	}
 }
 
+// Amplitudes are world px (the camera zoom multiplies them on screen).
+BOSS_SPAWN_RUMBLE :: 2.2 // peak of the build-up while she materializes
+BOSS_SPAWN_KICK :: 4.0 // the punctuating jolt as she wakes
+BOSS_SPAWN_KICK_DUR :: 0.45
+
+// Kick (or re-arm) the screenshake: jitter of up to `mag` world px, fading
+// quadratically over `dur` seconds.
+screen_shake :: proc(mag, dur: f32) {
+	g.shake_mag = mag
+	g.shake_dur = dur
+	g.shake_t = dur
+}
+
 update_camera :: proc() {
 	screen_w := f32(rl.GetScreenWidth())
 	screen_h := f32(rl.GetScreenHeight())
@@ -798,6 +859,16 @@ update_camera :: proc() {
 		target.y = clamp(target.y, half_h, map_h - half_h)
 	} else {
 		target.y = map_h / 2
+	}
+
+	// Shake rides on top of the clamped follow, so it can nudge past the map edge
+	// by a few px -- invisible at these amplitudes, and it keeps the jitter honest
+	// instead of flattening against the bounds.
+	if g.shake_t > 0 {
+		falloff := g.shake_t / g.shake_dur
+		mag := g.shake_mag * falloff * falloff
+		target.x += f32(rl.GetRandomValue(-100, 100)) / 100 * mag
+		target.y += f32(rl.GetRandomValue(-100, 100)) / 100 * mag
 	}
 	g.camera.target = target
 }

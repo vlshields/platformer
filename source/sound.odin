@@ -20,6 +20,7 @@ Sounds :: struct {
 	player_land:     rl.Sound, // a hard landing after a fall
 	enemy_dies:      rl.Sound, // any enemy dies
 	enemy_boss:      rl.Sound, // the boss begins a telegraphed attack
+	boss_spawn:      rl.Sound,
 	weelbot_fire:    rl.Sound, // a weelbot looses a laser bolt
 	flybot_aggro:    rl.Sound, // a flybot (insect) first spots the player
 	game_over:       rl.Sound, // the player dies and the run ends
@@ -44,6 +45,7 @@ sound_init :: proc() {
 	sfx.player_land = rl.LoadSound("assets/audio/sfx/player_land.wav")
 	sfx.enemy_dies = rl.LoadSound("assets/audio/sfx/enemy_dies.wav")
 	sfx.enemy_boss = rl.LoadSound("assets/audio/sfx/enemy_boss.wav")
+	sfx.boss_spawn = rl.LoadSound("assets/audio/sfx/boss_spawn.wav")
 	sfx.weelbot_fire = rl.LoadSound("assets/audio/sfx/enemy_weelbot_attack.wav")
 	sfx.flybot_aggro = rl.LoadSound("assets/audio/sfx/enemy_flybots_agroed.wav")
 	sfx.game_over = rl.LoadSound("assets/audio/sfx/game_over.wav")
@@ -68,6 +70,7 @@ sound_set_volume :: proc(v: f32) {
 	rl.SetSoundVolume(sfx.player_land, v)
 	rl.SetSoundVolume(sfx.enemy_dies, v)
 	rl.SetSoundVolume(sfx.enemy_boss, v)
+	rl.SetSoundVolume(sfx.boss_spawn, v)
 	rl.SetSoundVolume(sfx.weelbot_fire, v)
 	rl.SetSoundVolume(sfx.flybot_aggro, v)
 	rl.SetSoundVolume(sfx.game_over, v)
@@ -90,6 +93,7 @@ sound_shutdown :: proc() {
 	rl.UnloadSound(sfx.player_land)
 	rl.UnloadSound(sfx.enemy_dies)
 	rl.UnloadSound(sfx.enemy_boss)
+	rl.UnloadSound(sfx.boss_spawn)
 	rl.UnloadSound(sfx.weelbot_fire)
 	rl.UnloadSound(sfx.flybot_aggro)
 	rl.UnloadSound(sfx.game_over)

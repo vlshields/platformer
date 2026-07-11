@@ -42,6 +42,8 @@ HELLBOT_HITBOX_H :: 22
 HELLBOT_OFFSET_X :: (HELLBOT_FRAME - HELLBOT_HITBOX_W) / 2 // 7: box centered in frame
 HELLBOT_OFFSET_Y :: HELLBOT_FRAME - HELLBOT_HITBOX_H // 10: feet on the frame's bottom edge
 
+HELLBOT_IDLE_FRAMES :: 6
+HELLBOT_IDLE_FPS :: 8.0
 HELLBOT_MOVE_FRAMES :: 8
 HELLBOT_MOVE_FPS :: 10.0
 HELLBOT_ATTACK_FRAMES :: 2
@@ -130,6 +132,7 @@ Hellbot :: struct {
 // Textures are shared across every hellbot, so they live in one holder rather
 // than being reloaded per instance.
 Hellbot_Assets :: struct {
+	idle:         rl.Texture2D,
 	move:         rl.Texture2D,
 	attack:       rl.Texture2D,
 	death:        rl.Texture2D,
@@ -140,6 +143,7 @@ Hellbot_Assets :: struct {
 hellbot_assets_load :: proc() -> Hellbot_Assets {
 	shader := rl.LoadShaderFromMemory(nil, strings.clone_to_cstring(HELLBOT_FLASH_FS, context.temp_allocator))
 	return {
+		idle = rl.LoadTexture("assets/sprites/enemies/enemy_hellbot_idle.png"),
 		move = rl.LoadTexture("assets/sprites/enemies/enemy_hellbot_move.png"),
 		attack = rl.LoadTexture("assets/sprites/enemies/enemy_hellbot_attack.png"),
 		death = rl.LoadTexture("assets/sprites/enemies/enemy_hellbot_death.png"),
@@ -177,6 +181,7 @@ hellbots_reset :: proc(hbs: []Hellbot, spawns: []rl.Vector2) {
 }
 
 hellbots_destroy :: proc(hbs: []Hellbot, assets: ^Hellbot_Assets) {
+	rl.UnloadTexture(assets.idle)
 	rl.UnloadTexture(assets.move)
 	rl.UnloadTexture(assets.attack)
 	rl.UnloadTexture(assets.death)
@@ -285,10 +290,10 @@ hellbot_update :: proc(hb: ^Hellbot, target: rl.Vector2, tm: Tilemap, cam: rl.Ca
 	hb.vel.y = min(hb.vel.y + HELLBOT_GRAVITY * dt, HELLBOT_MAX_FALL)
 	hb.on_ground = tilemap_move_box(&hb.box, &hb.vel, tm, dt)
 
-	// Animation: only restart the clip when the sprite sheet actually changes
-	// (to/from Attack), so toggling Idle<->Chase doesn't stutter the walk cycle.
+	// Animation: every state runs its own sheet now (idle/move/attack), so restart
+	// the clip on any state change to keep the frame index starting at 0.
 	new_state := hellbot_pick_state(attacking, hb.aggro)
-	if (new_state == .Attack) != (hb.state == .Attack) {
+	if new_state != hb.state {
 		hb.anim_time = 0
 	}
 	hb.state = new_state
@@ -486,8 +491,10 @@ hellbots_draw :: proc(hbs: []Hellbot, assets: Hellbot_Assets) {
 			tex, frames, fps, loop = assets.death, HELLBOT_DEATH_FRAMES, HELLBOT_DEATH_FPS, false
 		case .Attack:
 			tex, frames, fps, loop = assets.attack, HELLBOT_ATTACK_FRAMES, HELLBOT_ATTACK_FPS, true
-		case .Idle, .Chase:
+		case .Chase:
 			tex, frames, fps, loop = assets.move, HELLBOT_MOVE_FRAMES, HELLBOT_MOVE_FPS, true
+		case .Idle:
+			tex, frames, fps, loop = assets.idle, HELLBOT_IDLE_FRAMES, HELLBOT_IDLE_FPS, true
 		}
 
 		frame := int(hb.anim_time * fps)

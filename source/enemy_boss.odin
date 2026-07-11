@@ -24,6 +24,11 @@ BOSS_DEATH_CELL_W :: 90 // death sheet cell, px (wider than the body: the debris
 BOSS_DEATH_CELL_H :: 55
 BOSS_DEATH_FRAMES :: 12
 BOSS_DEATH_FPS :: 12.0
+BOSS_SPAWN_FRAMES :: 8
+// The spawn cinematic's length: the 8 frames are stretched across all of it
+// (deliberately slow), and it covers the audible span of the boss_spawn sfx --
+// the wav rings out by ~6s (the rest of the file is silence).
+BOSS_SPAWN_DUR :: 6.0
 BOSS_HITBOX_W :: 52
 BOSS_HITBOX_H :: 48
 BOSS_OFFSET_X :: (BOSS_FRAME - BOSS_HITBOX_W) / 2 // 6: box centered in frame
@@ -96,6 +101,7 @@ Boss_State :: enum {
 	Beam_Fire,
 	Phase_Change, // HP bar regenerates between phases (invulnerable)
 	Summon, // brief pose while the brood is spawned
+	Spawn, // materialize cinematic on waking: invulnerable, no attacks, music paused
 }
 
 Boss :: struct {
@@ -117,6 +123,7 @@ Boss :: struct {
 	poison_tick:     f32, // counts down between poison damage ticks
 	next_attack:     int, // rotates through the phase's attack list
 	summon_pending:  bool, // raised on entering Summon; the game spawns the brood and clears it
+	spawn_finished:  bool, // raised when the spawn cinematic ends; the game resumes the music and clears it
 	// Bullet hell.
 	venom:           [BOSS_MAX_VENOM]Bullet,
 	hell_ring_timer: f32, // counts down to the next ring
@@ -141,6 +148,7 @@ Boss :: struct {
 
 Boss_Assets :: struct {
 	flap:         rl.Texture2D,
+	spawn:        rl.Texture2D,
 	death:        rl.Texture2D,
 	flash_shader: rl.Shader,
 	flash_loc:    i32,
@@ -151,6 +159,7 @@ boss_assets_load :: proc() -> Boss_Assets {
 	shader := rl.LoadShaderFromMemory(nil, strings.clone_to_cstring(HELLBOT_FLASH_FS, context.temp_allocator))
 	return {
 		flap = rl.LoadTexture("assets/sprites/enemies/bosses/boss1_giant_insect.png"),
+		spawn = rl.LoadTexture("assets/sprites/enemies/bosses/boss1_giant_insect-spawn.png"),
 		death = rl.LoadTexture("assets/sprites/enemies/bosses/boss1_giant_insect_death.png"),
 		flash_shader = shader,
 		flash_loc = rl.GetShaderLocation(shader, "flash"),
@@ -159,11 +168,13 @@ boss_assets_load :: proc() -> Boss_Assets {
 
 boss_assets_destroy :: proc(assets: ^Boss_Assets) {
 	rl.UnloadTexture(assets.flap)
+	rl.UnloadTexture(assets.spawn)
 	rl.UnloadTexture(assets.death)
 	rl.UnloadShader(assets.flash_shader)
 }
 
-// Wake the boss at her spawn point in phase 1, full health, hovering.
+// Wake the boss at her spawn point in phase 1, full health, opening on the
+// materialize cinematic (the fight proper begins when it ends).
 boss_spawn :: proc(b: ^Boss, at: rl.Vector2) {
 	b^ = Boss {
 		box    = {at.x - BOSS_HITBOX_W / 2, at.y - BOSS_HITBOX_H / 2, BOSS_HITBOX_W, BOSS_HITBOX_H},
@@ -171,8 +182,9 @@ boss_spawn :: proc(b: ^Boss, at: rl.Vector2) {
 		active = true,
 		hp     = BOSS_MAX_HP,
 		phase  = 1,
-		state  = .Hover,
+		state  = .Spawn,
 	}
+	rl.PlaySound(sfx.boss_spawn)
 }
 
 // Fully retire the boss (level load / restart). Leaves her inactive and silent.
@@ -191,10 +203,11 @@ boss_is_engaged :: proc(b: ^Boss) -> bool {
 
 // Knock `amount` off her health. In phase 1, hitting zero doesn't kill -- it kicks
 // off the regenerating-bar transition into phase 2. In phase 2, zero is death.
-// Damage is ignored mid-transition (the bar is refilling) and once dead/dying.
+// Damage is ignored mid-transition (the bar is refilling), through the spawn
+// cinematic, and once dead/dying.
 // Returns true only on the true (phase 2) killing blow, for the Hol payout.
 boss_damage :: proc(b: ^Boss, amount: int) -> (killed: bool) {
-	if !b.active || b.dying || b.state == .Phase_Change {
+	if !b.active || b.dying || b.state == .Phase_Change || b.state == .Spawn {
 		return false
 	}
 	b.hp -= amount
@@ -230,7 +243,7 @@ boss_enter_state :: proc(b: ^Boss, s: Boss_State) {
 	case .Beam_Charge:
 		// Roar as the telegraphed wind-up begins (the player's cue to reposition).
 		rl.PlaySound(sfx.enemy_boss)
-	case .Hover, .Beam_Fire, .Phase_Change:
+	case .Hover, .Beam_Fire, .Phase_Change, .Spawn:
 	// no attack cue
 	}
 }
@@ -259,7 +272,11 @@ boss_update :: proc(b: ^Boss, p: ^Player, tm: Tilemap, dt: f32) {
 	b.state_time += dt
 
 	target := player_center(p^)
-	b.facing_left = target.x < boss_center(b^).x
+	if b.state != .Spawn {
+		// Facing is frozen through the spawn cinematic; a mid-materialize flip
+		// as the player crosses under her would break the shot.
+		b.facing_left = target.x < boss_center(b^).x
+	}
 
 	switch b.state {
 	case .Hover:
@@ -320,6 +337,13 @@ boss_update :: proc(b: ^Boss, p: ^Player, tm: Tilemap, dt: f32) {
 	case .Summon:
 		b.vel = {}
 		if b.state_time >= BOSS_SUMMON_POSE {
+			boss_enter_state(b, .Hover)
+		}
+
+	case .Spawn:
+		b.vel = {}
+		if b.state_time >= BOSS_SPAWN_DUR {
+			b.spawn_finished = true
 			boss_enter_state(b, .Hover)
 		}
 	}
@@ -586,6 +610,20 @@ boss_draw :: proc(b: Boss, assets: Boss_Assets) {
 		h := f32(BOSS_DEATH_CELL_H)
 		c := boss_center(b)
 		rl.DrawTexturePro(assets.death, src, {c.x - w / 2, c.y - h / 2, w, h}, {}, 0, rl.WHITE)
+		return
+	}
+
+	// Spawn cinematic: the materialize sheet replaces the flap cycle, its frames
+	// spread across the whole duration.
+	if b.active && b.state == .Spawn {
+		progress := clamp(b.state_time / BOSS_SPAWN_DUR, 0, 1)
+		sframe := min(int(progress * BOSS_SPAWN_FRAMES), BOSS_SPAWN_FRAMES - 1)
+		ssrc := rl.Rectangle{f32(sframe * BOSS_FRAME), 0, BOSS_FRAME, BOSS_FRAME}
+		if b.facing_left {
+			ssrc.width = -BOSS_FRAME
+		}
+		sdst := rl.Rectangle{b.box.x - BOSS_OFFSET_X, b.box.y - BOSS_OFFSET_Y, BOSS_FRAME, BOSS_FRAME}
+		rl.DrawTexturePro(assets.spawn, ssrc, sdst, {}, 0, rl.WHITE)
 		return
 	}
 

@@ -133,13 +133,22 @@ quit_game :: proc() {
 menu_swing_offset :: proc(delay: f32, from_left: bool) -> f32 {
 	c1 :: 1.70158
 	c3 :: c1 + 1.0
-	dist := f32(rl.GetScreenWidth())
 	if g.menu_outro {
+		dist := f32(rl.GetScreenWidth())
 		p := clamp((g.menu_outro_t - delay) / MENU_OUTRO_DUR, 0, 1)
 		eased := c3 * p * p * p - c1 * p * p // ease-in-back: dips below 0, then launches
 		return (from_left ? -1 : 1) * eased * dist
 	}
-	p := clamp((g.menu_intro_t - delay) / MENU_INTRO_DUR, 0, 1)
+	return swing_in_offset(g.menu_intro_t - delay, MENU_INTRO_DUR, from_left)
+}
+
+// The raw swing-in half of the motion, on a caller-supplied clock so it can run
+// off something other than the menu's intro (the boss-HUD entrance reuses it).
+swing_in_offset :: proc(t, dur: f32, from_left: bool) -> f32 {
+	c1 :: 1.70158
+	c3 :: c1 + 1.0
+	dist := f32(rl.GetScreenWidth())
+	p := clamp(t / dur, 0, 1)
 	// ease-out-back: overshoots 1 near the end for the settle-back.
 	u := p - 1
 	eased := 1 + c3 * u * u * u + c1 * u * u
