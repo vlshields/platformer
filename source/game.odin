@@ -221,6 +221,11 @@ load_level :: proc(name: string) {
 		return
 	}
 
+	// `name` may be an exit target owned by the old tilemap; decide everything that
+	// reads it before the destroy below frees it out from under us.
+	entering_hub := name == "base"
+	start_tutorial := name == "level1" && !g.tutorial_played
+
 	tilemap_destroy(&g.tilemap)
 	delete(g.hellbots)
 	delete(g.weelbots)
@@ -228,7 +233,7 @@ load_level :: proc(name: string) {
 	delete(g.npcs)
 
 	g.tilemap = tm
-	g.in_hub = name == "base"
+	g.in_hub = entering_hub
 	g.player.spawn = tm.spawn
 	// HP carries over between rooms: a transition cleans up in-flight state but
 	// shouldn't heal the player. Stash it across the reset (which refills to max).
@@ -248,7 +253,7 @@ load_level :: proc(name: string) {
 	rl.ResumeMusicStream(g.music)
 	// The input tutorial runs over level 1 only, the first time the player enters it;
 	// moving to any other room clears whatever prompt is up.
-	if name == "level1" && !g.tutorial_played {
+	if start_tutorial {
 		g.tutorial_played = true
 		tutorial_start()
 	} else {
