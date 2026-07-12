@@ -20,6 +20,7 @@ Upgrade :: enum {
 	Extra_Aura,
 	Bounce_Around,
 	Status_Quo,
+	Sniper,
 }
 
 // Display copy for one upgrade. `desc` is drawn with raylib's multiline DrawText,
@@ -62,6 +63,24 @@ upgrade_info := [Upgrade]Upgrade_Info {
 		name = "STATUS QUO",
 		desc = "Your primary attack\ndeals double damage\nto enemies suffering\na status effect\n(stun or poison).",
 	},
+	.Sniper =  {
+		name = "SNIPER",
+		desc = "Hold fire to charge\na piercing laser;\nrelease to fire it:\n16 base damage to\nall in its path. The\nboss stops it.\n\nYour rifle no longer\nautofires.",
+	},
+}
+
+// Mutually exclusive picks: owning either keeps the other out of the offer.
+// Sniper rewires the rifle away from autofired projectiles, so Bounce Around's
+// ricochet would have nothing to act on.
+@(private = "file")
+upgrade_excluded :: proc(u: Upgrade, owned: [Upgrade]bool) -> bool {
+	#partial switch u {
+	case .Sniper:
+		return owned[.Bounce_Around]
+	case .Bounce_Around:
+		return owned[.Sniper]
+	}
+	return false
 }
 
 // Total Hol earned at which an upgrade is offered. Each threshold the player's
@@ -86,7 +105,7 @@ upgrade_choice_open :: proc() {
 	pool: [len(Upgrade)]Upgrade
 	pool_n := 0
 	for u in Upgrade {
-		if !g.player.upgrades[u] {
+		if !g.player.upgrades[u] && !upgrade_excluded(u, g.player.upgrades) {
 			pool[pool_n] = u
 			pool_n += 1
 		}

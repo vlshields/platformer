@@ -170,6 +170,13 @@ Player :: struct {
 	hol_orbs:      [MAX_HOL_ORBS]Hol_Orb, // motes in flight from kills to the player
 	upgrades:      [Upgrade]bool, // permanent powerups the player has earned
 	flashbang_t:   f32, // > 0 while the flashbang's white screen-flash fades out
+	sniper_charge: f32, // Sniper: 0..SNIPER_CHARGE_TIME while fire is held
+	sniper_mote_t: f32, // counts down between charge motes while charging
+	sniper_particles: [MAX_SNIPER_PARTICLES]Spark, // motes converging on the muzzle
+	tracer_to:     rl.Vector2, // charge tracer endpoint, clipped to the first wall
+	beam_from:     rl.Vector2, // fired beam endpoints, for the fading draw
+	beam_to:       rl.Vector2,
+	beam_timer:    f32, // > 0 while the fired beam is still drawn
 }
 
 // Rifle overlay: pivot is on the frame's center column at the gun's centerline
@@ -203,6 +210,43 @@ MAX_BULLETS :: 64
 BULLET_SPEED :: 460.0
 FIRE_COOLDOWN :: 0.14 // seconds between shots
 BOUNCE_MAX :: 2 // Bounce Around: ricochets a shot makes to nearby enemies
+
+// Sniper upgrade: the rifle stops autofiring; holding fire instead builds a
+// charge, and releasing looses an instant piercing beam along the aim -- but
+// only from a full charge; an early release dumps what was banked. The beam is
+// a hitscan ray marched in small steps so hits land in distance order: it bites
+// every enemy it crosses once, splashes on the first solid tile, and only the
+// boss is dense enough to stop it early.
+SNIPER_DAMAGE :: 16 // base damage per enemy pierced
+SNIPER_CHARGE_TIME :: 0.75 // seconds of held fire to loose a beam
+SNIPER_BEAM_RANGE :: 520.0 // max beam reach, world px
+SNIPER_BEAM_STEP :: 4.0 // ray-march step, under every enemy hitbox's size
+SNIPER_BEAM_STEPS :: int(SNIPER_BEAM_RANGE / SNIPER_BEAM_STEP)
+SNIPER_BEAM_LIFE :: 0.22 // seconds the fired beam lingers on screen
+SNIPER_MAX_HITS :: 24 // enemies one beam can pierce (skip-list capacity)
+SNIPER_SHAKE_MAG :: 2.5 // screenshake kick when the beam fires
+SNIPER_SHAKE_DUR :: 0.12
+
+// The fired beam draws as three additive layers -- a wide menacing red sheath
+// over a hot orange body over a white core -- all fading with beam_timer.
+SNIPER_BEAM_GLOW_W :: 7.0
+SNIPER_BEAM_MID_W :: 3.4
+SNIPER_BEAM_CORE_W :: 1.4
+SNIPER_GLOW_COLOR :: rl.Color{255, 40, 40, 110}
+SNIPER_MID_COLOR :: rl.Color{255, 120, 90, 200}
+SNIPER_CORE_COLOR :: rl.Color{255, 245, 230, 255}
+
+// Charge-up effect (primitive particles, like every other effect here): red
+// motes spawn on a ring around the muzzle and fly straight inward, each timed
+// to die on arrival, so the charge reads as energy drawn into the barrel. A
+// dim tracer telegraphs the shot line and a muzzle glow swells with the charge.
+MAX_SNIPER_PARTICLES :: 48
+SNIPER_PARTICLE_INTERVAL :: 0.03 // seconds between motes while charging
+SNIPER_PARTICLE_RADIUS :: 18.0 // spawn ring radius around the muzzle
+SNIPER_PARTICLE_SPEED :: 90.0 // px/s inward
+SNIPER_PARTICLE_SIZE :: 1.5 // mote radius, world px
+SNIPER_MOTE_COLOR :: rl.Color{255, 80, 60, 220}
+SNIPER_TRACER_COLOR :: rl.Color{255, 60, 50, 90} // alpha scaled by charge
 
 // Fireball special: a 16x16 flame sprite (4 frames) that flies along the aim,
 // cancels enemy projectiles it passes over, and detonates for FIREBALL_DAMAGE on
@@ -370,6 +414,10 @@ player_reset :: proc(p: ^Player) {
 	// the old world) are cleared.
 	p.hol_orbs = {}
 	p.flashbang_t = 0
+	p.sniper_charge = 0
+	p.sniper_mote_t = 0
+	p.sniper_particles = {}
+	p.beam_timer = 0
 }
 
 // Take a hit. Damage is ignored while invulnerable (e.g. mid-dash). The aura
@@ -832,8 +880,11 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 	forward := p.facing_left ? f32(180) : 0
 	p.aim_angle = forward + (p.facing_left ? p.aim_vert : -p.aim_vert)
 
-	// Shooting works anywhere -- standing, jumping, or falling.
-	if input_fire_down() && p.fire_timer <= 0 {
+	// Shooting works anywhere -- standing, jumping, or falling. With the Sniper
+	// upgrade the trigger charges a piercing beam instead of autofiring.
+	if p.upgrades[.Sniper] {
+		player_update_sniper(p, tm, hellbots, weelbots, insects, boss, dt)
+	} else if input_fire_down() && p.fire_timer <= 0 {
 		player_fire(p)
 		rl.PlaySound(sfx.player_fire)
 		p.fire_timer = FIRE_COOLDOWN
@@ -1362,6 +1413,206 @@ player_fire :: proc(p: ^Player) {
 	}
 }
 
+// World-space muzzle tip: the rifle pivot pushed out along the current aim.
+@(private = "file")
+player_muzzle :: proc(p: Player) -> rl.Vector2 {
+	rad := math.to_radians(p.aim_angle)
+	return player_rifle_pivot(p) + rl.Vector2{math.cos(rad), math.sin(rad)} * RIFLE_BARREL_LEN
+}
+
+// Drive the Sniper upgrade's charge-and-release loop. Holding fire builds the
+// charge (banked at full until let go), sheds motes into the muzzle, and keeps
+// the tracer clipped to the first wall. Only releasing fires -- and only if the
+// charge is full; an early release just dumps what was banked.
+@(private = "file")
+player_update_sniper :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss, dt: f32) {
+	p.beam_timer = max(0, p.beam_timer - dt)
+
+	if input_fire_down() {
+		p.sniper_charge = min(p.sniper_charge + dt, SNIPER_CHARGE_TIME)
+		player_spawn_charge_motes(p, dt)
+		p.tracer_to = beam_march_walls(p^, tm)
+	} else {
+		if p.sniper_charge >= SNIPER_CHARGE_TIME {
+			player_fire_sniper_beam(p, tm, hellbots, weelbots, insects, boss)
+		}
+		p.sniper_charge = 0
+	}
+
+	for &s in p.sniper_particles {
+		if s.life <= 0 {
+			continue
+		}
+		s.life -= dt
+		s.pos += s.vel * dt
+	}
+}
+
+// Shed charge motes at a steady cadence while the beam is charging: each spawns
+// on a ring around the muzzle and flies straight inward, its life timed to die
+// on arrival, so the effect reads as energy being drawn into the barrel.
+@(private = "file")
+player_spawn_charge_motes :: proc(p: ^Player, dt: f32) {
+	p.sniper_mote_t -= dt
+	if p.sniper_mote_t > 0 {
+		return
+	}
+	p.sniper_mote_t = SNIPER_PARTICLE_INTERVAL
+	muzzle := player_muzzle(p^)
+	for &s in p.sniper_particles {
+		if s.life > 0 {
+			continue
+		}
+		ang := math.to_radians(f32(rl.GetRandomValue(0, 359)))
+		r := SNIPER_PARTICLE_RADIUS * f32(rl.GetRandomValue(60, 100)) / 100
+		inward := rl.Vector2{math.cos(ang), math.sin(ang)}
+		s = {
+			pos  = muzzle + inward * r,
+			vel  = -inward * SNIPER_PARTICLE_SPEED,
+			life = r / SNIPER_PARTICLE_SPEED,
+		}
+		return
+	}
+}
+
+// Where a beam fired right now would end, considering walls only: the aim line
+// marched out to the first solid tile or its max range. Keeps the charge tracer
+// from shining through walls.
+@(private = "file")
+beam_march_walls :: proc(p: Player, tm: Tilemap) -> rl.Vector2 {
+	rad := math.to_radians(p.aim_angle)
+	dir := rl.Vector2{math.cos(rad), math.sin(rad)}
+	pos := player_muzzle(p)
+	for _ in 0 ..< SNIPER_BEAM_STEPS {
+		pos += dir * SNIPER_BEAM_STEP
+		if tilemap_is_solid(tm, tile_floor(pos.x, f32(tm.tile_w)), tile_floor(pos.y, f32(tm.tile_h))) {
+			break
+		}
+	}
+	return pos
+}
+
+// Register enemy `e` on the beam's been-hit list, reporting whether it was
+// already there -- so a fat hitbox spanning several march steps is bitten once.
+@(private = "file")
+beam_struck :: proc(hit: ^[SNIPER_MAX_HITS]rawptr, n: ^int, e: rawptr) -> bool {
+	for i in 0 ..< n^ {
+		if hit[i] == e {
+			return true
+		}
+	}
+	if n^ < SNIPER_MAX_HITS {
+		hit[n^] = e
+		n^ += 1
+	}
+	return false
+}
+
+// Damage one sniper-beam hit deals, honoring the same Mission Critical crit
+// roll as the rifle (rolled per enemy pierced).
+@(private = "file")
+sniper_damage :: proc(p: ^Player, at: rl.Vector2) -> int {
+	if p.upgrades[.Mission_Critical] && rl.GetRandomValue(1, 100) <= CRIT_CHANCE {
+		spawn_crit_label(p, at)
+		return SNIPER_DAMAGE * CRIT_MULTIPLIER
+	}
+	return SNIPER_DAMAGE
+}
+
+// Loose the sniper beam: an instant ray from the muzzle along the aim, marched
+// in small steps so hits resolve in distance order. Every enemy crossed is
+// bitten once (with impact sparks at the wound); healbugs are checked before
+// the boss so a bug hovering over her silhouette is still culled. The boss is
+// the one thing the beam cannot pierce; a solid tile also stops it.
+@(private = "file")
+player_fire_sniper_beam :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss) {
+	rad := math.to_radians(p.aim_angle)
+	dir := rl.Vector2{math.cos(rad), math.sin(rad)}
+	muzzle := player_muzzle(p^)
+
+	p.gun_recoil = 1
+	rl.PlaySound(sfx.player_fire)
+	screen_shake(SNIPER_SHAKE_MAG, SNIPER_SHAKE_DUR)
+	tutorial_notify_fire()
+
+	hit: [SNIPER_MAX_HITS]rawptr
+	hit_n := 0
+	pos := muzzle
+	for _ in 0 ..< SNIPER_BEAM_STEPS {
+		pos += dir * SNIPER_BEAM_STEP
+		if tilemap_is_solid(tm, tile_floor(pos.x, f32(tm.tile_w)), tile_floor(pos.y, f32(tm.tile_h))) {
+			spawn_impact_sparks(p, pos, dir)
+			break
+		}
+		for &hb in hellbots {
+			if !hb.active || hb.state == .Dead || !rl.CheckCollisionPointRec(pos, hb.box) {
+				continue
+			}
+			if beam_struck(&hit, &hit_n, rawptr(&hb)) {
+				continue
+			}
+			dmg := status_quo_damage(p, sniper_damage(p, pos), hb.stun > 0 || hb.poison_timer > 0)
+			if hellbot_damage(&hb, dmg) {
+				spawn_hol_orbs(p, hellbot_center(hb))
+			}
+			spawn_impact_sparks(p, pos, dir)
+		}
+		for &wb in weelbots {
+			if !wb.active || wb.state == .Dead || !rl.CheckCollisionPointRec(pos, wb.box) {
+				continue
+			}
+			if beam_struck(&hit, &hit_n, rawptr(&wb)) {
+				continue
+			}
+			dmg := status_quo_damage(p, sniper_damage(p, pos), wb.stun > 0 || wb.poison_timer > 0)
+			if weelbot_damage(&wb, dmg) {
+				spawn_hol_orbs(p, weelbot_center(wb))
+			}
+			spawn_impact_sparks(p, pos, dir)
+		}
+		for &it in insects {
+			if !it.active || !rl.CheckCollisionPointRec(pos, it.box) {
+				continue
+			}
+			if beam_struck(&hit, &hit_n, rawptr(&it)) {
+				continue
+			}
+			dmg := status_quo_damage(p, sniper_damage(p, pos), it.stun > 0 || it.poison_timer > 0)
+			if insect_damage(&it, dmg) {
+				spawn_hol_orbs(p, insect_center(it))
+			}
+			spawn_impact_sparks(p, pos, dir)
+		}
+		if boss_is_engaged(boss) {
+			for &bug in boss.bugs {
+				if !bug.active || !rl.CheckCollisionPointRec(pos, bug.box) {
+					continue
+				}
+				if beam_struck(&hit, &hit_n, rawptr(&bug)) {
+					continue
+				}
+				dmg := status_quo_damage(p, sniper_damage(p, pos), bug.poison_timer > 0)
+				if healbug_damage(&bug, dmg) {
+					spawn_hol_orbs(p, healbug_center(bug))
+				}
+				spawn_impact_sparks(p, pos, dir)
+			}
+		}
+		if boss_is_engaged(boss) && boss.active && rl.CheckCollisionPointRec(pos, boss.box) {
+			dmg := status_quo_damage(p, sniper_damage(p, pos), boss.poison_timer > 0)
+			if boss_damage(boss, dmg) {
+				spawn_boss_bounty(p, boss_center(boss^))
+			}
+			spawn_impact_sparks(p, pos, dir)
+			break
+		}
+	}
+
+	p.beam_from = muzzle
+	p.beam_to = pos
+	p.beam_timer = SNIPER_BEAM_LIFE
+}
+
 // Nearest live enemy whose box overlaps the viewport, measured from `from` and
 // skipping `exclude` (the enemy a ricochet just struck). Returns its center and
 // whether anything qualified -- the target for a Bounce Around ricochet.
@@ -1717,6 +1968,8 @@ player_draw :: proc(p: Player) {
 		}
 	}
 
+	player_draw_sniper(p)
+
 	for f in p.fireballs {
 		if f.alive {
 			if f.poison {
@@ -1843,6 +2096,62 @@ draw_bullet_laser :: proc(b: Bullet) {
 	rl.DrawLineEx(tail, b.pos, LASER_GLOW_W, LASER_GLOW_COLOR)
 	rl.DrawLineEx(tail, b.pos, LASER_CORE_W, LASER_CORE_COLOR)
 	rl.DrawCircleV(b.pos, LASER_CORE_W, rl.WHITE)
+}
+
+// Sniper visuals. The fired beam is three additive layers -- a wide red sheath,
+// a hot orange body, a white core -- fading and thinning over its short linger.
+// While charging: the inward-falling motes, a tracer telegraphing the shot line
+// (angrier as the charge builds), a swelling muzzle glow, and a red dial filling
+// around the aim reticle so the release moment is readable at a glance.
+@(private = "file")
+player_draw_sniper :: proc(p: Player) {
+	if !p.upgrades[.Sniper] {
+		return
+	}
+
+	if p.beam_timer > 0 {
+		t := p.beam_timer / SNIPER_BEAM_LIFE
+		rl.BeginBlendMode(.ADDITIVE)
+		glow := SNIPER_GLOW_COLOR
+		glow.a = u8(f32(glow.a) * t)
+		rl.DrawLineEx(p.beam_from, p.beam_to, SNIPER_BEAM_GLOW_W * t, glow)
+		mid := SNIPER_MID_COLOR
+		mid.a = u8(f32(mid.a) * t)
+		rl.DrawLineEx(p.beam_from, p.beam_to, SNIPER_BEAM_MID_W * t, mid)
+		rl.EndBlendMode()
+		core := SNIPER_CORE_COLOR
+		core.a = u8(255 * t)
+		rl.DrawLineEx(p.beam_from, p.beam_to, max(SNIPER_BEAM_CORE_W * t, 0.6), core)
+		rl.DrawCircleV(p.beam_to, 2.5 * t, core)
+	}
+
+	for s in p.sniper_particles {
+		if s.life > 0 {
+			rl.DrawCircleV(s.pos, SNIPER_PARTICLE_SIZE, SNIPER_MOTE_COLOR)
+		}
+	}
+
+	if p.sniper_charge <= 0 {
+		return
+	}
+	c := p.sniper_charge / SNIPER_CHARGE_TIME
+	muzzle := player_muzzle(p)
+	rad := math.to_radians(p.aim_angle)
+	dir := rl.Vector2{math.cos(rad), math.sin(rad)}
+
+	tracer := SNIPER_TRACER_COLOR
+	tracer.a = u8(f32(tracer.a) * c)
+	rl.DrawLineEx(muzzle, p.tracer_to, 1, tracer)
+
+	rl.BeginBlendMode(.ADDITIVE)
+	rl.DrawCircleV(muzzle, 2 + 6 * c, {255, 50, 40, u8(120 * c)})
+	rl.DrawCircleV(muzzle, 1 + 2.5 * c, {255, 200, 180, u8(200 * c)})
+	rl.EndBlendMode()
+
+	// The dial flashes white once the shot is banked, cueing the release.
+	reticle := muzzle + dir * AIM_AID_LEN
+	dial := c >= 1 ? SNIPER_CORE_COLOR : SNIPER_MOTE_COLOR
+	rl.DrawRing(reticle, AIM_RETICLE_R + 1, AIM_RETICLE_R + 2.5, 0, 360 * c, 24, dial)
 }
 
 // A fireball: the 16x16 flame sprite animated through its frames and rotated to
