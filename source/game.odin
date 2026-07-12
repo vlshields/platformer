@@ -460,6 +460,11 @@ enemies_alive :: proc() -> int {
 			n += 1
 		}
 	}
+	for bug in g.boss.bugs {
+		if bug.active {
+			n += 1
+		}
+	}
 	return n
 }
 

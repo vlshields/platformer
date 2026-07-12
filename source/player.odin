@@ -662,6 +662,20 @@ reflected_bolt_hits_enemy :: proc(p: ^Player, b: ^Bullet, hellbots: []Hellbot, w
 	if !b.alive || !b.reflected {
 		return
 	}
+	if boss_is_engaged(boss) {
+		for &bug in boss.bugs {
+			if !bug.active {
+				continue
+			}
+			if rl.CheckCollisionPointRec(b.pos, bug.box) {
+				if healbug_damage(&bug, REFLECT_DAMAGE) {
+					spawn_hol_orbs(p, healbug_center(bug))
+				}
+				b.alive = false
+				return
+			}
+		}
+	}
 	if boss_is_engaged(boss) && boss.active && rl.CheckCollisionPointRec(b.pos, boss.box) {
 		if boss_damage(boss, REFLECT_DAMAGE) {
 			spawn_boss_bounty(p, boss_center(boss^))
@@ -1103,6 +1117,24 @@ player_tick_enemy_poison :: proc(p: ^Player, hellbots: []Hellbot, weelbots: []We
 			spawn_venom_burst(p, insect_center(it), VENOM_TICK_DRIP_COUNT)
 		}
 	}
+	for &bug in boss.bugs {
+		if bug.poison_timer <= 0 {
+			continue
+		}
+		if !bug.active {
+			bug.poison_timer = 0
+			continue
+		}
+		bug.poison_timer = max(0, bug.poison_timer - dt)
+		bug.poison_tick -= dt
+		if bug.poison_tick <= 0 {
+			bug.poison_tick += POISON_DOT_INTERVAL
+			if healbug_damage(&bug, POISON_DOT_DAMAGE) {
+				spawn_hol_orbs(p, healbug_center(bug))
+			}
+			spawn_venom_burst(p, healbug_center(bug), VENOM_TICK_DRIP_COUNT)
+		}
+	}
 	if boss.poison_timer > 0 {
 		if !boss_is_engaged(boss) || !boss.active {
 			boss.poison_timer = 0
@@ -1265,6 +1297,22 @@ fireball_hits_enemy :: proc(p: ^Player, box: rl.Rectangle, poison: bool, damage:
 			return true
 		}
 	}
+	if boss_is_engaged(boss) {
+		for &bug in boss.bugs {
+			if !bug.active {
+				continue
+			}
+			if rl.CheckCollisionRecs(box, bug.box) {
+				if healbug_damage(&bug, damage) {
+					spawn_hol_orbs(p, healbug_center(bug))
+				} else if poison {
+					bug.poison_timer = POISON_DOT_DURATION
+					bug.poison_tick = POISON_DOT_INTERVAL
+				}
+				return true
+			}
+		}
+	}
 	if boss_is_engaged(boss) && boss.active && rl.CheckCollisionRecs(box, boss.box) {
 		if boss_damage(boss, damage) {
 			spawn_boss_bounty(p, boss_center(boss^))
@@ -1348,6 +1396,14 @@ nearest_enemy_in_view :: proc(from: rl.Vector2, view: rl.Rectangle, hellbots: []
 		}
 		consider(from, insect_center(it), &best, &best_d, &found)
 	}
+	if boss_is_engaged(boss) {
+		for &bug in boss.bugs {
+			if !bug.active || rawptr(&bug) == exclude || !rl.CheckCollisionRecs(bug.box, view) {
+				continue
+			}
+			consider(from, healbug_center(bug), &best, &best_d, &found)
+		}
+	}
 	if boss_is_engaged(boss) && boss.active && rawptr(boss) != exclude && rl.CheckCollisionRecs(boss.box, view) {
 		consider(from, boss_center(boss^), &best, &best_d, &found)
 	}
@@ -1364,7 +1420,7 @@ player_update_bullets :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weel
 		}
 		b.pos += b.vel * dt
 		hit: rawptr
-		if bullet_hits_hellbot(p, &b, hellbots, &hit) || bullet_hits_weelbot(p, &b, weelbots, &hit) || bullet_hits_insect(p, &b, insects, &hit) || bullet_hits_boss(p, &b, boss, &hit) {
+		if bullet_hits_hellbot(p, &b, hellbots, &hit) || bullet_hits_weelbot(p, &b, weelbots, &hit) || bullet_hits_insect(p, &b, insects, &hit) || bullet_hits_healbug(p, &b, boss, &hit) || bullet_hits_boss(p, &b, boss, &hit) {
 			spawn_impact_sparks(p, b.pos, b.vel)
 			// Bounce Around: redirect what's left of the shot at the nearest other
 			// enemy still on screen, instead of letting it die on this hit.
@@ -1465,8 +1521,32 @@ bullet_hits_weelbot :: proc(p: ^Player, b: ^Bullet, weelbots: []Weelbot, hit: ^r
 	return false
 }
 
-// Test a bullet against the boss, if one is in play. A phase-2 killing blow sheds
-// a heap of Hol; phase-1 "death" just rolls her into the next phase (no payout).
+// Test a bullet against the boss's healing bugs, if she's in play. Checked before
+// the boss herself: the bugs hover over her silhouette, and a shot that clips one
+// should whittle the healers, not vanish into the bigger target behind them.
+@(private = "file")
+bullet_hits_healbug :: proc(p: ^Player, b: ^Bullet, boss: ^Boss, hit: ^rawptr) -> bool {
+	if !boss_is_engaged(boss) {
+		return false
+	}
+	for &bug in boss.bugs {
+		if !bug.active || rawptr(&bug) == b.last_hit {
+			continue
+		}
+		if rl.CheckCollisionPointRec(b.pos, bug.box) {
+			dmg := status_quo_damage(p, bullet_damage(p, b.pos), bug.poison_timer > 0)
+			if healbug_damage(&bug, dmg) {
+				spawn_hol_orbs(p, healbug_center(bug))
+			}
+			hit^ = rawptr(&bug)
+			return true
+		}
+	}
+	return false
+}
+
+// Test a bullet against the boss, if one is in play. A phase-3 killing blow sheds
+// a heap of Hol; earlier "deaths" just roll her into the next phase (no payout).
 @(private = "file")
 bullet_hits_boss :: proc(p: ^Player, b: ^Bullet, boss: ^Boss, hit: ^rawptr) -> bool {
 	if !boss_is_engaged(boss) || !boss.active || rawptr(boss) == b.last_hit {

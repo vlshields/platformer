@@ -9,7 +9,10 @@ import rl "vendor:raylib"
 // spray, and a charged venom beam she stands still to fire (her opening for the
 // player to punish). At 0 HP her bar regenerates and phase 2 begins: she summons
 // a brood of seven flybots and gains a venom-pool attack that floods the platform
-// under the player, forcing a jump to another ledge.
+// under the player, forcing a jump to another ledge. Zeroing the bar again opens
+// phase 3: the same rotation, but she summons her three healing bugs (a one-time
+// brood -- see enemy_healing_bug.odin) that beam her health back until they're
+// shot down.
 //
 // Player offense against the boss lives in player.odin (bullet/fireball/reflect
 // vs boss.box), mirroring how the regular enemies resolve. This file owns her AI
@@ -114,7 +117,7 @@ Boss :: struct {
 	death_time:      f32,
 	hp:              int,
 	flash:           f32, // 1 on a hit, decays (white flash)
-	phase:           int, // 1 or 2
+	phase:           int, // 1..3
 	anim_time:       f32,
 	bob_phase:       f32,
 	state:           Boss_State,
@@ -144,13 +147,18 @@ Boss :: struct {
 	pool_cooldown:   f32, // counts down to the next cast
 	pool_target:     rl.Rectangle, // platform footprint the telegraph tracks mid-cast
 	pool_target_ok:  bool, // false while the player is airborne over a gap
+	// Healing bugs (phase 3): summoned once, then only whittled down.
+	bugs:            [HEALBUG_COUNT]Healing_Bug,
+	heal_acc:        f32, // fractional hp banked by the bugs' beams
 }
 
 Boss_Assets :: struct {
 	flap:         rl.Texture2D,
 	spawn:        rl.Texture2D,
 	death:        rl.Texture2D,
-	flash_shader: rl.Shader,
+	bug_flap:     rl.Texture2D, // healing bug sheets live here: the bugs are hers
+	bug_death:    rl.Texture2D,
+	flash_shader: rl.Shader, // shared with the bugs (uniform set per draw)
 	flash_loc:    i32,
 }
 
@@ -161,6 +169,8 @@ boss_assets_load :: proc() -> Boss_Assets {
 		flap = rl.LoadTexture("assets/sprites/enemies/bosses/boss1_giant_insect.png"),
 		spawn = rl.LoadTexture("assets/sprites/enemies/bosses/boss1_giant_insect-spawn.png"),
 		death = rl.LoadTexture("assets/sprites/enemies/bosses/boss1_giant_insect_death.png"),
+		bug_flap = rl.LoadTexture("assets/sprites/enemies/enemy_healing_bug_idle_and_move_and_healing.png"),
+		bug_death = rl.LoadTexture("assets/sprites/enemies/enemy_healing_bug_death.png"),
 		flash_shader = shader,
 		flash_loc = rl.GetShaderLocation(shader, "flash"),
 	}
@@ -170,6 +180,8 @@ boss_assets_destroy :: proc(assets: ^Boss_Assets) {
 	rl.UnloadTexture(assets.flap)
 	rl.UnloadTexture(assets.spawn)
 	rl.UnloadTexture(assets.death)
+	rl.UnloadTexture(assets.bug_flap)
+	rl.UnloadTexture(assets.bug_death)
 	rl.UnloadShader(assets.flash_shader)
 }
 
@@ -201,11 +213,12 @@ boss_is_engaged :: proc(b: ^Boss) -> bool {
 	return b != nil && (b.active || b.dying)
 }
 
-// Knock `amount` off her health. In phase 1, hitting zero doesn't kill -- it kicks
-// off the regenerating-bar transition into phase 2. In phase 2, zero is death.
-// Damage is ignored mid-transition (the bar is refilling), through the spawn
-// cinematic, and once dead/dying.
-// Returns true only on the true (phase 2) killing blow, for the Hol payout.
+// Knock `amount` off her health. Before phase 3, hitting zero doesn't kill -- it
+// kicks off the regenerating-bar transition into the next phase. In phase 3, zero
+// is death, and any healing bugs still up burst with her. Damage is ignored
+// mid-transition (the bar is refilling), through the spawn cinematic, and once
+// dead/dying.
+// Returns true only on the true (phase 3) killing blow, for the Hol payout.
 boss_damage :: proc(b: ^Boss, amount: int) -> (killed: bool) {
 	if !b.active || b.dying || b.state == .Phase_Change || b.state == .Spawn {
 		return false
@@ -214,7 +227,7 @@ boss_damage :: proc(b: ^Boss, amount: int) -> (killed: bool) {
 	b.flash = 1
 	if b.hp <= 0 {
 		b.hp = 0
-		if b.phase == 1 {
+		if b.phase < 3 {
 			boss_enter_state(b, .Phase_Change)
 		} else {
 			b.active = false
@@ -222,6 +235,9 @@ boss_damage :: proc(b: ^Boss, amount: int) -> (killed: bool) {
 			rl.PlaySound(sfx.enemy_dies)
 			b.death_time = 0
 			b.vel = {}
+			for &bug in b.bugs {
+				healbug_kill(&bug)
+			}
 			killed = true
 		}
 	}
@@ -238,7 +254,13 @@ boss_enter_state :: proc(b: ^Boss, s: Boss_State) {
 		b.hell_spin = 0
 		rl.PlaySound(sfx.enemy_boss)
 	case .Summon:
-		b.summon_pending = true
+		// Phase 2's flybot brood lives game-side (the insects slice), so it's
+		// spawned via the pending flag; the phase-3 healing bugs are hers.
+		if b.phase >= 3 {
+			healbugs_spawn(b)
+		} else {
+			b.summon_pending = true
+		}
 		rl.PlaySound(sfx.enemy_boss)
 	case .Beam_Charge:
 		// Roar as the telegraphed wind-up begins (the player's cue to reposition).
@@ -249,9 +271,11 @@ boss_enter_state :: proc(b: ^Boss, s: Boss_State) {
 }
 
 boss_update :: proc(b: ^Boss, p: ^Player, tm: Tilemap, dt: f32) {
-	// Globs, splash droplets, and a live pool outlive the boss, so always tick them.
+	// Globs, splash droplets, and a live pool outlive the boss, so always tick
+	// them; the bugs' death bursts likewise need to keep playing under her own.
 	boss_update_venom(b, tm, dt)
 	venom_splash_update(b.splash[:], dt)
+	healbugs_update(b, tm, dt)
 	if b.pool_t > 0 {
 		b.pool_t = max(0, b.pool_t - dt)
 	}
@@ -324,12 +348,12 @@ boss_update :: proc(b: ^Boss, p: ^Player, tm: Tilemap, dt: f32) {
 		}
 
 	case .Phase_Change:
-		// The bar refills, then she rears into phase 2 and summons the brood.
+		// The bar refills, then she rears into the next phase and summons its brood.
 		b.vel = {}
 		b.hp = int(min(f32(BOSS_MAX_HP), f32(BOSS_MAX_HP) * (b.state_time / BOSS_REGEN_TIME)))
 		if b.state_time >= BOSS_REGEN_TIME {
 			b.hp = BOSS_MAX_HP
-			b.phase = 2
+			b.phase += 1
 			b.next_attack = 0
 			boss_enter_state(b, .Summon)
 		}
@@ -351,7 +375,7 @@ boss_update :: proc(b: ^Boss, p: ^Player, tm: Tilemap, dt: f32) {
 	// The venom pool runs on its own track alongside the state machine, so it
 	// overlaps the spray and the beam. The cooldown starts at zero when phase 2
 	// flips, so the first cast begins immediately (during the summon pose).
-	if b.phase == 2 && b.state != .Phase_Change {
+	if b.phase >= 2 && b.state != .Phase_Change {
 		if b.pool_cast > 0 {
 			b.pool_cast -= dt
 			b.pool_target, b.pool_target_ok = boss_pool_footprint(p^, tm)
@@ -596,6 +620,11 @@ boss_draw :: proc(b: Boss, assets: Boss_Assets) {
 		}
 	}
 	venom_splash_draw(splash[:])
+
+	// Healing bugs sit under her sprite (their beams run into her core), and their
+	// death bursts must keep playing through her own death clip.
+	bugs := b.bugs
+	healbugs_draw(bugs[:], b.active, boss_center(b), assets)
 
 	// Slain: the death clip plays her bursting into husk debris that dissolves to
 	// nothing (the sheet fades itself out; no tint needed). Its cells are wider than
