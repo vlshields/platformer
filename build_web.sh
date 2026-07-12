@@ -19,11 +19,18 @@ export EMSDK_QUIET=1
 # Note that there is a rayGUI equivalent: -define:RAYGUI_WASM_LIB=env.o
 odin build source/main_web -target:js_wasm32 -build-mode:obj -define:RAYLIB_WASM_LIB=env.o -define:RAYGUI_WASM_LIB=env.o -vet -strict-style -warnings-as-errors -disallow-do -out:$OUT_DIR/game.wasm.o
 
+# Newer Odin releases name the object game.wasm.obj regardless of -out.
+[[ -f $OUT_DIR/game.wasm.obj ]] && mv $OUT_DIR/game.wasm.obj $OUT_DIR/game.wasm.o
+
 ODIN_PATH=$(odin root)
 
 cp $ODIN_PATH/core/sys/wasm/js/odin.js $OUT_DIR
 
-files="$OUT_DIR/game.wasm.o ${ODIN_PATH}/vendor/raylib/wasm/libraylib.a ${ODIN_PATH}/vendor/raylib/wasm/libraygui.a"
+# Newer Odin releases ship the wasm raylib as libraylib.web.a.
+raylib_wasm="${ODIN_PATH}/vendor/raylib/wasm/libraylib.a"
+[[ -f "$raylib_wasm" ]] || raylib_wasm="${ODIN_PATH}/vendor/raylib/wasm/libraylib.web.a"
+
+files="$OUT_DIR/game.wasm.o $raylib_wasm ${ODIN_PATH}/vendor/raylib/wasm/libraygui.a"
 
 # index_template.html contains the javascript code that calls the procedures in
 # source/main_web/main_web.odin
