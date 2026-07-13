@@ -5,8 +5,8 @@ import rl "vendor:raylib"
 import rlgl "vendor:raylib/rlgl"
 
 // Levera's phase-3 attendants: three healing bugs summoned once at the final
-// phase change (never re-summoned, never respawned). Each flies to its own perch
-// around her and feeds her a mending beam worth HEALBUG_HEAL_RATE hp/s until it's
+// phase change (never re-summoned, never respawned). Each circles her on a shared
+// orbit and feeds her a mending beam worth HEALBUG_HEAL_RATE hp/s until it's
 // shot down, so the last phase becomes kill-the-healers-first. They carry no
 // attack of their own; player offense against them lives in player.odin alongside
 // the other enemies. They live inside the Boss (they exist only for her fight)
@@ -30,17 +30,22 @@ HEALBUG_MAX_HP :: 50
 HEALBUG_HEAL_RATE :: 3.0 // hp/s fed to the boss, per bug
 HEALBUG_FLASH_TIME :: 0.12
 
-// Hovering flight to a perch beside the boss, insect-style: eased steering, no
-// gravity, with a gentle bob once settled.
+// Hovering flight toward a point on the orbit ellipse: eased steering, no
+// gravity, with a gentle bob layered on top. The bugs ignore the tilemap
+// entirely (they're fliers weaving around the boss, never near the ground).
 HEALBUG_SPEED :: 120.0
 HEALBUG_ARRIVE_RADIUS :: 30.0
 HEALBUG_STEER_DAMP :: 4.0
 HEALBUG_BOB_AMP :: 4.0
 HEALBUG_BOB_FREQ :: 2.6
 
-// Fixed perches (offsets from the boss center): one either flank, one overhead,
-// so the trio fans around her instead of stacking.
-HEALBUG_PERCHES :: [HEALBUG_COUNT]rl.Vector2{{-52, -30}, {0, -56}, {52, -30}}
+// The trio circles the boss on a shared ellipse, spaced evenly, sweeping the full
+// 360 degrees -- every healer swings through the player-facing side once a lap
+// instead of hiding behind her. The ellipse is flat on purpose: the boss hovers
+// over the arena, so the orbit's low point must stay well clear of the platforms.
+HEALBUG_ORBIT_RADIUS_X :: 56.0
+HEALBUG_ORBIT_RADIUS_Y :: 26.0
+HEALBUG_ORBIT_SPEED :: 0.9 // rad/s: a lap every ~7s
 
 // The mending beam: a restorative green, deliberately softer than the venom
 // chartreuse so heal reads apart from harm.
@@ -62,20 +67,19 @@ Healing_Bug :: struct {
 	poison_tick:  f32, // counts down between poison damage ticks
 	anim_time:    f32,
 	bob_phase:    f32,
-	perch:        rl.Vector2, // this bug's hover offset from the boss center
+	orbit:        f32, // current angle on the shared ring around the boss
 }
 
-// Materialize the trio out of the boss, each assigned its perch. Called once,
-// on entering the phase-3 summon pose.
+// Materialize the trio out of the boss, spaced evenly around the orbit. Called
+// once, on entering the phase-3 summon pose.
 healbugs_spawn :: proc(b: ^Boss) {
-	perches := HEALBUG_PERCHES
 	origin := boss_center(b^)
 	for &bug, i in b.bugs {
 		bug = Healing_Bug {
 			box       = {origin.x - HEALBUG_HITBOX_W / 2, origin.y - HEALBUG_HITBOX_H / 2, HEALBUG_HITBOX_W, HEALBUG_HITBOX_H},
 			active    = true,
 			hp        = HEALBUG_MAX_HP,
-			perch     = perches[i],
+			orbit     = f32(i) * (2 * math.PI / HEALBUG_COUNT),
 			// Desync the cycles so the trio doesn't flap and pulse in lockstep.
 			anim_time = f32(rl.GetRandomValue(0, 100)) / 100,
 			bob_phase = f32(rl.GetRandomValue(0, 628)) / 100, // 0..2pi
@@ -117,10 +121,10 @@ healbug_center :: proc(bug: Healing_Bug) -> rl.Vector2 {
 	return {bug.box.x + bug.box.width / 2, bug.box.y + bug.box.height / 2}
 }
 
-// Fly each living bug toward its perch beside the boss and bank the trio's
+// Advance each living bug along its orbit around the boss and bank the trio's
 // combined healing into her. Fractional hp accumulates in heal_acc so the
 // 3 hp/s per bug lands exactly on her integer health.
-healbugs_update :: proc(b: ^Boss, tm: Tilemap, dt: f32) {
+healbugs_update :: proc(b: ^Boss, dt: f32) {
 	origin := boss_center(b^)
 	beaming := 0
 	for &bug in b.bugs {
@@ -137,7 +141,8 @@ healbugs_update :: proc(b: ^Boss, tm: Tilemap, dt: f32) {
 		bug.anim_time += dt
 		bug.bob_phase += dt
 
-		hover := origin + bug.perch
+		bug.orbit += HEALBUG_ORBIT_SPEED * dt
+		hover := origin + rl.Vector2{math.cos(bug.orbit) * HEALBUG_ORBIT_RADIUS_X, math.sin(bug.orbit) * HEALBUG_ORBIT_RADIUS_Y}
 		hover.y += math.sin(bug.bob_phase * HEALBUG_BOB_FREQ) * HEALBUG_BOB_AMP
 		to := hover - healbug_center(bug)
 		gap := math.sqrt(to.x * to.x + to.y * to.y)
@@ -151,7 +156,8 @@ healbugs_update :: proc(b: ^Boss, tm: Tilemap, dt: f32) {
 		}
 		bug.vel = math.lerp(bug.vel, desired, min(HEALBUG_STEER_DAMP * dt, 1))
 		bug.facing_left = origin.x < healbug_center(bug).x // beam issues toward the boss
-		tilemap_move_box(&bug.box, &bug.vel, tm, dt)
+		bug.box.x += bug.vel.x * dt
+		bug.box.y += bug.vel.y * dt
 		beaming += 1
 	}
 

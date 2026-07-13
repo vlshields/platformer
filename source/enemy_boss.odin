@@ -10,9 +10,9 @@ import rl "vendor:raylib"
 // player to punish). At 0 HP her bar regenerates and phase 2 begins: she summons
 // a brood of seven flybots and gains a venom-pool attack that floods the platform
 // under the player, forcing a jump to another ledge. Zeroing the bar again opens
-// phase 3: the same rotation, but she summons her three healing bugs (a one-time
-// brood -- see enemy_healing_bug.odin) that beam her health back until they're
-// shot down.
+// phase 3: the same rotation with the spray tightened into a five-armed spiral,
+// and she summons her three healing bugs (a one-time brood -- see
+// enemy_healing_bug.odin) that beam her health back until they're shot down.
 //
 // Player offense against the boss lives in player.odin (bullet/fireball/reflect
 // vs boss.box), mirroring how the regular enemies resolve. This file owns her AI
@@ -62,6 +62,12 @@ BOSS_HELL_RING :: 16 // globs per ring
 BOSS_HELL_INTERVAL :: 0.20 // seconds between rings
 BOSS_HELL_SPIN :: 0.32 // radians the ring rotates each wave (the spiral)
 BOSS_VENOM_SPEED :: 90.0
+
+// Phase 3 swaps the rings for a true spiral: five continuous streams, a small
+// volley on a fast interval with the arms winding between volleys.
+BOSS_HELL3_STREAMS :: 5
+BOSS_HELL3_INTERVAL :: 0.07
+BOSS_HELL3_SPIN :: 0.24 // radians the arms advance each volley
 
 // Charged beam: a stationary wind-up (the punish window) then a venom lance fired
 // along the direction locked at the end of the charge. The lance stops at the
@@ -275,7 +281,7 @@ boss_update :: proc(b: ^Boss, p: ^Player, tm: Tilemap, dt: f32) {
 	// them; the bugs' death bursts likewise need to keep playing under her own.
 	boss_update_venom(b, tm, dt)
 	venom_splash_update(b.splash[:], dt)
-	healbugs_update(b, tm, dt)
+	healbugs_update(b, dt)
 	if b.pool_t > 0 {
 		b.pool_t = max(0, b.pool_t - dt)
 	}
@@ -310,12 +316,13 @@ boss_update :: proc(b: ^Boss, p: ^Player, tm: Tilemap, dt: f32) {
 		}
 
 	case .Bullet_Hell:
-		// Hold roughly in place and wind out spiralling rings of venom.
+		// Hold roughly in place and wind out spiralling rings of venom
+		// (phase 3: five continuous spiral arms).
 		boss_fly_to(b, {boss_center(b^).x, b.home.y}, tm, dt)
 		b.hell_ring_timer -= dt
 		if b.hell_ring_timer <= 0 {
 			boss_fire_ring(b)
-			b.hell_ring_timer = BOSS_HELL_INTERVAL
+			b.hell_ring_timer = b.phase >= 3 ? BOSS_HELL3_INTERVAL : BOSS_HELL_INTERVAL
 		}
 		if b.state_time >= BOSS_HELL_DURATION {
 			boss_enter_state(b, .Hover)
@@ -426,17 +433,25 @@ boss_fly_to :: proc(b: ^Boss, point: rl.Vector2, tm: Tilemap, dt: f32) {
 	tilemap_move_box(&b.box, &b.vel, tm, dt)
 }
 
-// Spit one ring of venom globs evenly around the boss, rotated by the running spin
-// so successive rings wind into a spiral.
+// Spit one volley of venom globs evenly around the boss, rotated by the running
+// spin so successive volleys wind into a spiral. Phases 1-2 fire dense rings on a
+// slow cadence; phase 3 fires five globs on a fast one, so the arms read as
+// continuous spiral streams.
 @(private = "file")
 boss_fire_ring :: proc(b: ^Boss) {
+	globs := BOSS_HELL_RING
+	spin := f32(BOSS_HELL_SPIN)
+	if b.phase >= 3 {
+		globs = BOSS_HELL3_STREAMS
+		spin = BOSS_HELL3_SPIN
+	}
 	origin := boss_center(b^)
-	for i in 0 ..< BOSS_HELL_RING {
-		ang := b.hell_spin + f32(i) * (2 * math.PI / BOSS_HELL_RING)
+	for i in 0 ..< globs {
+		ang := b.hell_spin + f32(i) * (2 * math.PI / f32(globs))
 		dir := rl.Vector2{math.cos(ang), math.sin(ang)}
 		boss_add_venom(b, origin, dir * BOSS_VENOM_SPEED)
 	}
-	b.hell_spin += BOSS_HELL_SPIN
+	b.hell_spin += spin
 }
 
 @(private = "file")
