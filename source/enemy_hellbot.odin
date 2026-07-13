@@ -118,6 +118,8 @@ Hellbot :: struct {
 	stun:          f32, // > 0 while flashbang-stunned: AI frozen (flame cone cut)
 	poison_timer:  f32, // > 0 while the poison cocktail's DOT is ticking down
 	poison_tick:   f32, // counts down between poison damage ticks
+	wave:          int, // spawn wave; enemies past wave 1 start dormant (inactive)
+	spawn_fade:    f32, // > 0 while materializing in: sprite fades up under a shimmer
 	state:         Hellbot_State,
 	anim_time:     f32,
 	aggro:         bool,
@@ -152,7 +154,7 @@ hellbot_assets_load :: proc() -> Hellbot_Assets {
 	}
 }
 
-hellbots_spawn :: proc(spawns: []rl.Vector2, allocator := context.allocator) -> []Hellbot {
+hellbots_spawn :: proc(spawns: []Spawn_Point, allocator := context.allocator) -> []Hellbot {
 	hbs := make([]Hellbot, len(spawns), allocator)
 	hellbots_reset(hbs, spawns)
 	return hbs
@@ -160,8 +162,9 @@ hellbots_spawn :: proc(spawns: []rl.Vector2, allocator := context.allocator) -> 
 
 // (Re)initialize each bot at its spawn point: full health, idle, with a freshly
 // randomized standoff range and a desynced first shot. Used both on first spawn
-// and to restore the pack when the level restarts.
-hellbots_reset :: proc(hbs: []Hellbot, spawns: []rl.Vector2) {
+// and to restore the pack when the level restarts. Bots past wave 1 sit dormant
+// (inactive) until the game wakes their wave.
+hellbots_reset :: proc(hbs: []Hellbot, spawns: []Spawn_Point) {
 	for s, i in spawns {
 		if i >= len(hbs) {
 			break
@@ -169,8 +172,9 @@ hellbots_reset :: proc(hbs: []Hellbot, spawns: []rl.Vector2) {
 		jitter := f32(rl.GetRandomValue(-HELLBOT_RANGE_JITTER, HELLBOT_RANGE_JITTER))
 		hbs[i] = Hellbot {
 			// Spawn point is a Tiled "point": place the box so its feet rest there.
-			box           = {s.x - HELLBOT_HITBOX_W / 2, s.y - HELLBOT_HITBOX_H, HELLBOT_HITBOX_W, HELLBOT_HITBOX_H},
-			active        = true,
+			box           = {s.pos.x - HELLBOT_HITBOX_W / 2, s.pos.y - HELLBOT_HITBOX_H, HELLBOT_HITBOX_W, HELLBOT_HITBOX_H},
+			wave          = s.wave,
+			active        = s.wave <= 1,
 			hp            = HELLBOT_MAX_HP,
 			attack_range  = HELLBOT_ATTACK_RANGE + jitter,
 			// Desync packs so they don't all fire on the same frame.
@@ -217,6 +221,7 @@ hellbot_update :: proc(hb: ^Hellbot, target: rl.Vector2, tm: Tilemap, cam: rl.Ca
 
 	// The hit-flash fades regardless of state (it can fire on the killing blow).
 	hb.flash = max(0, hb.flash - dt / HELLBOT_FLASH_TIME)
+	hb.spawn_fade = max(0, hb.spawn_fade - dt)
 
 	// Dead: stop fighting, fall to rest, play the death clip out, then retire.
 	if hb.state == .Dead {
@@ -515,19 +520,24 @@ hellbots_draw :: proc(hbs: []Hellbot, assets: Hellbot_Assets) {
 			HELLBOT_FRAME,
 		}
 
+		tint := spawn_fade_tint(hb.spawn_fade)
+
 		// Route a flashing bot through the hit-flash shader; the uniform must be set
 		// per bot, and Begin/EndShaderMode flush the batch so values don't bleed.
 		if hb.flash > 0 {
 			flash := hb.flash
 			rl.SetShaderValue(assets.flash_shader, assets.flash_loc, &flash, .FLOAT)
 			rl.BeginShaderMode(assets.flash_shader)
-			rl.DrawTexturePro(tex, src, dst, {}, 0, rl.WHITE)
+			rl.DrawTexturePro(tex, src, dst, {}, 0, tint)
 			rl.EndShaderMode()
 		} else if poison_overlay_begin(hb.poison_timer) {
-			rl.DrawTexturePro(tex, src, dst, {}, 0, rl.WHITE)
+			rl.DrawTexturePro(tex, src, dst, {}, 0, tint)
 			rl.EndShaderMode()
 		} else {
-			rl.DrawTexturePro(tex, src, dst, {}, 0, rl.WHITE)
+			rl.DrawTexturePro(tex, src, dst, {}, 0, tint)
+		}
+		if hb.spawn_fade > 0 {
+			spawn_shimmer_draw(dst, hb.spawn_fade)
 		}
 
 		// A slim health bar floats above any bot that's hurt but still alive.

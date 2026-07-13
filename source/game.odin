@@ -5,6 +5,7 @@ import "core:log"
 import "core:math"
 import "core:strings"
 import rl "vendor:raylib"
+import rlgl "vendor:raylib/rlgl"
 
 WINDOW_W :: 1280
 WINDOW_H :: 720
@@ -76,7 +77,22 @@ Game :: struct {
 	boss_defeated:    bool, // set on the boss's killing blow; victory waits for her death clip
 	run_time:         f64, // seconds of live play this run, shown in the HUD timer (ms-accurate)
 	in_hub:           bool, // the base room is loaded: no run timer (it starts on level1)
+	// Enemy waves: rooms can stagger their spawns via the Tiled `wave_number`
+	// property. Enemies past wave 1 sit dormant until every live enemy is down,
+	// then the next wave materializes in; the exit stays sealed until the last
+	// wave is wiped out too.
+	wave:             int, // wave currently in play
+	max_wave:         int, // highest wave any spawn in the room asks for
 	exit_hint_t:      f32, // seconds left on the "slay all enemies" HUD hint after bumping a locked exit
+	// Checkpoint: touching a room's checkpoint post (unlocked by clearing its waves)
+	// banks that room as the run's respawn point -- death resumes there with
+	// progress intact instead of wiping back to base. Session-only, never saved.
+	level_name:        string, // bare name of the loaded map (e.g. "arena"), owned
+	checkpoint_set:    bool, // a respawn point is banked this session
+	checkpoint_level:  string, // level the run respawns into, owned
+	checkpoint_lit:    bool, // the loaded room's checkpoint has been activated
+	checkpoint_anim_t: f32, // seconds since it lit; drives the power-on clip
+	checkpoint_tex:    rl.Texture2D,
 	tilemap:          Tilemap,
 	player:           Player,
 	hellbots:         []Hellbot,
@@ -164,6 +180,7 @@ init :: proc() {
 	}
 	g.tilemap = tm
 	g.in_hub = true
+	g.level_name = strings.clone("base")
 
 	// The title screen runs its own little scene; load its map once for the parallax
 	// backdrop it shares with the boss arena (main_menu_parallax_bg.png).
@@ -182,7 +199,10 @@ init :: proc() {
 	g.weelbots = weelbots_spawn(g.tilemap.weelbot_spawns)
 
 	g.insect_assets = insect_assets_load()
-	g.insects = insects_spawn(g.tilemap.insect_spawns)
+	g.insects = insects_spawn(g.tilemap.insect_spawns, g.tilemap.minibug_spawns)
+
+	g.wave = 1
+	g.max_wave = spawns_max_wave(g.tilemap)
 
 	g.npc_assets = npc_assets_load()
 	g.npcs = npcs_spawn(g.tilemap.npc_spawns)
@@ -194,6 +214,8 @@ init :: proc() {
 		"assets/sprites/input_prompts/Gamepad/xbox_button_back_icon_outline.png",
 	)
 	g.upgrade_prompt_kb = rl.LoadTexture("assets/sprites/input_prompts/keyboard_and_mouse/keyboard_q.png")
+
+	g.checkpoint_tex = rl.LoadTexture("assets/sprites/env/checkpoint.png")
 
 	g.control_rows = controls_load()
 	g.menu_prompts = menu_prompts_load()
@@ -225,6 +247,10 @@ load_level :: proc(name: string) {
 	// reads it before the destroy below frees it out from under us.
 	entering_hub := name == "base"
 	start_tutorial := name == "level1" && !g.tutorial_played
+	new_name := strings.clone(name)
+	// Re-entering the checkpoint's own room finds its post already lit (held on the
+	// last frame); everywhere else the local post starts dark.
+	checkpoint_lit := g.checkpoint_set && name == g.checkpoint_level
 
 	tilemap_destroy(&g.tilemap)
 	delete(g.hellbots)
@@ -242,8 +268,14 @@ load_level :: proc(name: string) {
 	g.player.hp = carried_hp
 	g.hellbots = hellbots_spawn(tm.hellbot_spawns)
 	g.weelbots = weelbots_spawn(tm.weelbot_spawns)
-	g.insects = insects_spawn(tm.insect_spawns)
+	g.insects = insects_spawn(tm.insect_spawns, tm.minibug_spawns)
 	g.npcs = npcs_spawn(tm.npc_spawns)
+	delete(g.level_name)
+	g.level_name = new_name
+	g.checkpoint_lit = checkpoint_lit
+	g.checkpoint_anim_t = checkpoint_lit ? f32(CHECKPOINT_FRAMES) / CHECKPOINT_FPS : 0
+	g.wave = 1
+	g.max_wave = spawns_max_wave(tm)
 	g.game_over = false
 	g.exit_hint_t = 0
 	g.boss_fight_active = false // fresh tilemap restores the gate; the room re-arms
@@ -275,17 +307,63 @@ start_boss_fight :: proc() {
 }
 
 // Spawn Levera's brood at the start of phase 2: one flybot above each arena
-// platform. Replaces the (empty) insect set the boss room loads with.
+// platform. Replaces the (empty) insect set the boss room loads with. They fade
+// in with the wave shimmer so the summon doesn't pop.
 boss_summon_flybots :: proc() {
-	spawns := make([]rl.Vector2, BOSS_SUMMON_COUNT, context.temp_allocator)
+	spawns := make([]Spawn_Point, BOSS_SUMMON_COUNT, context.temp_allocator)
 	// Centered over the seven right-hand platforms, dropped in from above so they
 	// fan down into the fight.
 	cols := [BOSS_SUMMON_COUNT]f32{43.5, 47.5, 51.5, 56.5, 60.5, 63.5, 68.5}
 	for c, i in cols {
-		spawns[i] = {c * f32(g.tilemap.tile_w), 13 * f32(g.tilemap.tile_h)}
+		spawns[i] = {{c * f32(g.tilemap.tile_w), 13 * f32(g.tilemap.tile_h)}, 1}
 	}
 	delete(g.insects)
-	g.insects = insects_spawn(spawns)
+	g.insects = insects_spawn(spawns, nil)
+	for &it in g.insects {
+		it.spawn_fade = SPAWN_FADE_DUR
+	}
+}
+
+// The highest wave any enemy spawn in the map asks for; 1 for maps that don't
+// stagger their spawns.
+spawns_max_wave :: proc(tm: Tilemap) -> int {
+	mw := 1
+	for s in tm.hellbot_spawns {
+		mw = max(mw, s.wave)
+	}
+	for s in tm.weelbot_spawns {
+		mw = max(mw, s.wave)
+	}
+	for s in tm.insect_spawns {
+		mw = max(mw, s.wave)
+	}
+	for s in tm.minibug_spawns {
+		mw = max(mw, s.wave)
+	}
+	return mw
+}
+
+// Wake every dormant enemy assigned to `wave`: it becomes live in place and
+// materializes in over SPAWN_FADE_DUR (sprite alpha up, shimmer over it).
+wake_wave :: proc(wave: int) {
+	for &hb in g.hellbots {
+		if hb.wave == wave {
+			hb.active = true
+			hb.spawn_fade = SPAWN_FADE_DUR
+		}
+	}
+	for &wb in g.weelbots {
+		if wb.wave == wave {
+			wb.active = true
+			wb.spawn_fade = SPAWN_FADE_DUR
+		}
+	}
+	for &it in g.insects {
+		if it.wave == wave {
+			it.active = true
+			it.spawn_fade = SPAWN_FADE_DUR
+		}
+	}
 }
 
 update :: proc() {
@@ -391,6 +469,7 @@ playing_draw :: proc() {
 
 	rl.BeginMode2D(g.camera)
 	tilemap_draw(g.tilemap)
+	checkpoint_draw()
 	npcs_draw(g.npcs, g.npc_assets)
 	hellbots_draw(g.hellbots, g.hellbot_assets)
 	weelbots_draw(g.weelbots, g.weelbot_assets)
@@ -489,13 +568,23 @@ update_world :: proc(dt: f32) {
 		}
 	}
 
+	// Waves: once every live enemy is down and the room still owes one, wake the
+	// next wave. This runs before the exit check (which also demands the last
+	// wave), so clearing wave 1 can't slip the player out ahead of wave 2.
+	if g.wave < g.max_wave && enemies_alive() == 0 {
+		g.wave += 1
+		wake_wave(g.wave)
+	}
+
+	checkpoint_update(dt)
+
 	// Stepping into an exit zone warps to the linked level; everything below
 	// operates on this frame's (about-to-be-discarded) world, so bail out first.
 	// Outside the base hub the exit stays sealed until every enemy in the room is
-	// slain; bumping a sealed exit raises a short HUD hint instead.
+	// slain (across every wave); bumping a sealed exit raises a short HUD hint.
 	g.exit_hint_t = max(g.exit_hint_t - dt, 0)
 	if target, ok := tilemap_player_exit(g.tilemap, g.player.box); ok {
-		if g.in_hub || enemies_alive() == 0 {
+		if g.in_hub || (g.wave >= g.max_wave && enemies_alive() == 0) {
 			load_level(target)
 			return
 		}
@@ -579,12 +668,16 @@ update_world :: proc(dt: f32) {
 	}
 }
 
-// Death ends the run. There is no checkpoint or in-place revive: restarting drops
-// the player back in the base hub with a clean slate -- no banked Hol, no earned
-// upgrades, and the milestone offers re-armed. Progress wiped before the reload so
-// player_reset recomputes health/aura from the now-empty upgrade set. The run
-// timer sits at zero until they step out into level1 again.
+// Start the run over from scratch: the player drops back in the base hub with a
+// clean slate -- no banked Hol, no earned upgrades, the milestone offers re-armed,
+// and any banked checkpoint forgotten (dying with one resumes there via
+// checkpoint_respawn instead of coming through here). Progress wiped before the
+// reload so player_reset recomputes health/aura from the now-empty upgrade set.
+// The run timer sits at zero until they step out into level1 again.
 restart_game :: proc() {
+	g.checkpoint_set = false
+	delete(g.checkpoint_level)
+	g.checkpoint_level = {}
 	g.run_time = 0
 	g.dialogue.first_run = false // any restarted run is past the first; "first_run" scenes retire
 	g.enemies_killed = 0
@@ -835,6 +928,59 @@ draw_stun_marker :: proc(box: rl.Rectangle, elapsed: f32) {
 	}
 }
 
+SPAWN_FADE_DUR :: 0.9 // seconds a woken enemy takes to materialize in
+SPAWN_SHIMMER_COLOR :: rl.Color{140, 220, 255, 255} // cool teleport glow, apart from any attack palette
+
+// Sprite tint for an enemy `fade` seconds from fully materialized: alpha climbs
+// from nothing to solid as the fade runs out. Plain white for settled enemies,
+// so draw paths can use this unconditionally.
+spawn_fade_tint :: proc(fade: f32) -> rl.Color {
+	if fade <= 0 {
+		return rl.WHITE
+	}
+	return {255, 255, 255, u8(255 * (1 - clamp(fade / SPAWN_FADE_DUR, 0, 1)))}
+}
+
+// Additive shimmer over a materializing enemy: a broad halo and a hot core, both
+// brightest the instant the wave wakes and dying off as the sprite's own alpha
+// climbs, so it reads as light condensing into the body. A fast flicker rides on
+// the brightness to sell the "unstable while forming" look.
+spawn_shimmer_draw :: proc(dst: rl.Rectangle, fade: f32) {
+	t := clamp(fade / SPAWN_FADE_DUR, 0, 1) // 1 just woken -> 0 solid
+	flicker := 0.85 + 0.15 * math.sin(fade * 45)
+	center := rl.Vector2{dst.x + dst.width / 2, dst.y + dst.height / 2}
+	size := max(dst.width, dst.height)
+
+	rl.BeginBlendMode(.ADDITIVE)
+	rlgl.SetTexture(rlgl.GetTextureIdDefault())
+	rlgl.Begin(rlgl.QUADS)
+	halo := SPAWN_SHIMMER_COLOR
+	halo.a = u8(70 * t * flicker)
+	shimmer_quad(center, size * (1.3 + 0.9 * t), halo)
+	core := SPAWN_SHIMMER_COLOR
+	core.a = u8(150 * t * flicker)
+	shimmer_quad(center, size * (0.4 + 0.6 * t), core)
+	rlgl.End()
+	rlgl.SetTexture(0)
+	rl.EndBlendMode()
+}
+
+// One screen-aligned quad, fed into the open rlgl QUADS batch. Texcoords map the
+// default white texture so the color comes through flat.
+@(private = "file")
+shimmer_quad :: proc(center: rl.Vector2, size: f32, col: rl.Color) {
+	h := size * 0.5
+	rlgl.Color4ub(col.r, col.g, col.b, col.a)
+	rlgl.TexCoord2f(0, 0)
+	rlgl.Vertex2f(center.x - h, center.y - h)
+	rlgl.TexCoord2f(0, 1)
+	rlgl.Vertex2f(center.x - h, center.y + h)
+	rlgl.TexCoord2f(1, 1)
+	rlgl.Vertex2f(center.x + h, center.y + h)
+	rlgl.TexCoord2f(1, 0)
+	rlgl.Vertex2f(center.x + h, center.y - h)
+}
+
 // Amplitudes are world px (the camera zoom multiplies them on screen).
 BOSS_SPAWN_RUMBLE :: 2.2 // peak of the build-up while she materializes
 BOSS_SPAWN_KICK :: 4.0 // the punctuating jolt as she wakes
@@ -923,6 +1069,9 @@ shutdown :: proc() {
 	rl.UnloadShader(g.poison_shader)
 	rl.UnloadTexture(g.upgrade_prompt_pad)
 	rl.UnloadTexture(g.upgrade_prompt_kb)
+	rl.UnloadTexture(g.checkpoint_tex)
+	delete(g.level_name)
+	delete(g.checkpoint_level)
 	controls_destroy(g.control_rows)
 	menu_prompts_destroy(g.menu_prompts)
 	dialogue_destroy(&g.dialogue)

@@ -79,6 +79,8 @@ Weelbot :: struct {
 	stun:          f32, // > 0 while flashbang-stunned: AI frozen until it counts down
 	poison_timer:  f32, // > 0 while the poison cocktail's DOT is ticking down
 	poison_tick:   f32, // counts down between poison damage ticks
+	wave:          int, // spawn wave; enemies past wave 1 start dormant (inactive)
+	spawn_fade:    f32, // > 0 while materializing in: sprite fades up under a shimmer
 	state:         Weelbot_State,
 	anim_time:     f32,
 	aggro:         bool,
@@ -117,7 +119,7 @@ weelbot_assets_load :: proc() -> Weelbot_Assets {
 	}
 }
 
-weelbots_spawn :: proc(spawns: []rl.Vector2, allocator := context.allocator) -> []Weelbot {
+weelbots_spawn :: proc(spawns: []Spawn_Point, allocator := context.allocator) -> []Weelbot {
 	wbs := make([]Weelbot, len(spawns), allocator)
 	weelbots_reset(wbs, spawns)
 	return wbs
@@ -125,8 +127,9 @@ weelbots_spawn :: proc(spawns: []rl.Vector2, allocator := context.allocator) -> 
 
 // (Re)initialize each bot at its spawn point: full health, idle, with a freshly
 // randomized standoff range and a desynced first shot. Used both on first spawn and
-// to restore the pack when the level restarts.
-weelbots_reset :: proc(wbs: []Weelbot, spawns: []rl.Vector2) {
+// to restore the pack when the level restarts. Bots past wave 1 sit dormant
+// (inactive) until the game wakes their wave.
+weelbots_reset :: proc(wbs: []Weelbot, spawns: []Spawn_Point) {
 	for s, i in spawns {
 		if i >= len(wbs) {
 			break
@@ -134,8 +137,9 @@ weelbots_reset :: proc(wbs: []Weelbot, spawns: []rl.Vector2) {
 		jitter := f32(rl.GetRandomValue(-WEELBOT_RANGE_JITTER, WEELBOT_RANGE_JITTER))
 		wbs[i] = Weelbot {
 			// Spawn point is a Tiled "point": place the box so its feet rest there.
-			box           = {s.x - WEELBOT_HITBOX_W / 2, s.y - WEELBOT_HITBOX_H, WEELBOT_HITBOX_W, WEELBOT_HITBOX_H},
-			active        = true,
+			box           = {s.pos.x - WEELBOT_HITBOX_W / 2, s.pos.y - WEELBOT_HITBOX_H, WEELBOT_HITBOX_W, WEELBOT_HITBOX_H},
+			wave          = s.wave,
+			active        = s.wave <= 1,
 			hp            = WEELBOT_MAX_HP,
 			attack_range  = WEELBOT_ATTACK_RANGE + jitter,
 			// Desync packs so they don't all fire on the same frame.
@@ -185,6 +189,7 @@ weelbot_update :: proc(wb: ^Weelbot, target: rl.Vector2, tm: Tilemap, cam: rl.Ca
 
 	// The hit-flash fades regardless of state (it can fire on the killing blow).
 	wb.flash = max(0, wb.flash - dt / WEELBOT_FLASH_TIME)
+	wb.spawn_fade = max(0, wb.spawn_fade - dt)
 
 	// Dead: stop fighting, fall to rest, play the death clip out, then retire. Its
 	// bolts keep flying so a kill doesn't blink away shots already on the way.
@@ -392,19 +397,24 @@ weelbots_draw :: proc(wbs: []Weelbot, assets: Weelbot_Assets) {
 			WEELBOT_FRAME,
 		}
 
+		tint := spawn_fade_tint(wb.spawn_fade)
+
 		// Route a flashing bot through the hit-flash shader; the uniform must be set
 		// per bot, and Begin/EndShaderMode flush the batch so values don't bleed.
 		if wb.flash > 0 {
 			flash := wb.flash
 			rl.SetShaderValue(assets.flash_shader, assets.flash_loc, &flash, .FLOAT)
 			rl.BeginShaderMode(assets.flash_shader)
-			rl.DrawTexturePro(tex, src, dst, {}, 0, rl.WHITE)
+			rl.DrawTexturePro(tex, src, dst, {}, 0, tint)
 			rl.EndShaderMode()
 		} else if poison_overlay_begin(wb.poison_timer) {
-			rl.DrawTexturePro(tex, src, dst, {}, 0, rl.WHITE)
+			rl.DrawTexturePro(tex, src, dst, {}, 0, tint)
 			rl.EndShaderMode()
 		} else {
-			rl.DrawTexturePro(tex, src, dst, {}, 0, rl.WHITE)
+			rl.DrawTexturePro(tex, src, dst, {}, 0, tint)
+		}
+		if wb.spawn_fade > 0 {
+			spawn_shimmer_draw(dst, wb.spawn_fade)
 		}
 
 		// The rifle is part of the body, so it rides along while alive but vanishes
@@ -443,7 +453,7 @@ weelbot_draw_gun :: proc(wb: Weelbot, gun: rl.Texture2D) {
 	climb := (wb.facing_left ? WEELBOT_RECOIL_ANGLE : -WEELBOT_RECOIL_ANGLE) * wb.gun_recoil
 	pivot := weelbot_gun_pivot(wb)
 	gdst := rl.Rectangle{pivot.x + back.x, pivot.y + back.y, WEELBOT_FRAME, WEELBOT_FRAME}
-	rl.DrawTexturePro(gun, gsrc, gdst, gorigin, wb.aim_angle + climb, rl.WHITE)
+	rl.DrawTexturePro(gun, gsrc, gdst, gorigin, wb.aim_angle + climb, spawn_fade_tint(wb.spawn_fade))
 }
 
 // World-space rifle pivot: the gun's grip at the bot's hands. The column mirrors

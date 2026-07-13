@@ -28,6 +28,14 @@ Exit_Zone :: struct {
 	target: string, // destination level name, owned/cloned
 }
 
+// An enemy spawn point plus the wave it belongs to (the Tiled `wave_number`
+// property, defaulting to 1). Enemies past wave 1 start dormant; the game wakes
+// each wave once the previous one is wiped out (see game.odin).
+Spawn_Point :: struct {
+	pos:  rl.Vector2,
+	wave: int,
+}
+
 // A rectangular trigger that fires a named game event when the player steps into
 // it (e.g. "boss_fight" to seal the arena). `event` is the bare Tiled
 // `trigger_event` property; the game decides what each event does and gates it so
@@ -46,14 +54,17 @@ Tilemap :: struct {
 	layers:                []Tile_Layer,
 	solid:                 []bool, // width*height, true where a tile blocks movement
 	spawn:                 rl.Vector2, // player spawn point, in pixels
-	hellbot_spawns:        []rl.Vector2, // hellbot spawn points, in pixels
-	weelbot_spawns:        []rl.Vector2, // weelbot spawn points, in pixels
-	insect_spawns:         []rl.Vector2, // insect spawn points, in pixels
+	hellbot_spawns:        []Spawn_Point, // hellbot spawn points, in pixels
+	weelbot_spawns:        []Spawn_Point, // weelbot spawn points, in pixels
+	insect_spawns:         []Spawn_Point, // flybot spawn points, in pixels
+	minibug_spawns:        []Spawn_Point, // minibug spawn points, in pixels
 	npc_spawns:            []rl.Vector2, // NPC spawn points (feet), in pixels
 	exits:                 []Exit_Zone, // level-transition trigger zones
 	triggers:              []Trigger_Zone, // named-event trigger zones (e.g. boss fight)
 	boss_spawn:            rl.Vector2, // boss spawn point, in pixels
 	has_boss:              bool, // whether this map carries a boss
+	checkpoint_pos:        rl.Vector2, // checkpoint point (base of the post), in pixels
+	has_checkpoint:        bool, // whether this map carries a checkpoint
 	// Optional parallax backdrop: a vertical sheet of stacked full-screen layers,
 	// back-to-front, scrolled behind the world (see parallax_draw).
 	parallax:              rl.Texture2D,
@@ -136,9 +147,10 @@ tilemap_load :: proc(tmx_path: string, allocator := context.allocator) -> (tm: T
 // rectangles, so x/y is the top-left corner with an explicit width/height.
 @(private = "file")
 parse_objects :: proc(doc: ^xml.Document, map_id: xml.Element_ID, tm: ^Tilemap) {
-	hellbots := make([dynamic]rl.Vector2)
-	weelbots := make([dynamic]rl.Vector2)
-	insects := make([dynamic]rl.Vector2)
+	hellbots := make([dynamic]Spawn_Point)
+	weelbots := make([dynamic]Spawn_Point)
+	insects := make([dynamic]Spawn_Point)
+	minibugs := make([dynamic]Spawn_Point)
 	npcs := make([dynamic]rl.Vector2)
 	exits := make([dynamic]Exit_Zone)
 	triggers := make([dynamic]Trigger_Zone)
@@ -206,15 +218,22 @@ parse_objects :: proc(doc: ^xml.Document, map_id: xml.Element_ID, tm: ^Tilemap) 
 				continue
 			}
 
+			// Enemy names appear in both the older capitalized and the newer
+			// lowercase Tiled spellings, so accept either.
 			switch name {
 			case "Player":
 				tm.spawn = pos
-			case "Enemy_Hellbot":
-				append(&hellbots, pos)
-			case "Enemy_weelbot":
-				append(&weelbots, pos)
-			case "Enemy_insect":
-				append(&insects, pos)
+			case "checkpoint":
+				tm.checkpoint_pos = pos
+				tm.has_checkpoint = true
+			case "Enemy_Hellbot", "enemy_hellbot":
+				append(&hellbots, Spawn_Point{pos, object_wave(doc, obj_id)})
+			case "Enemy_weelbot", "enemy_weelbot":
+				append(&weelbots, Spawn_Point{pos, object_wave(doc, obj_id)})
+			case "Enemy_insect", "enemy_insect":
+				append(&insects, Spawn_Point{pos, object_wave(doc, obj_id)})
+			case "Enemy_minibug", "enemy_minibug":
+				append(&minibugs, Spawn_Point{pos, object_wave(doc, obj_id)})
 			}
 		}
 	}
@@ -222,6 +241,7 @@ parse_objects :: proc(doc: ^xml.Document, map_id: xml.Element_ID, tm: ^Tilemap) 
 	tm.hellbot_spawns = hellbots[:]
 	tm.weelbot_spawns = weelbots[:]
 	tm.insect_spawns = insects[:]
+	tm.minibug_spawns = minibugs[:]
 	tm.npc_spawns = npcs[:]
 	tm.exits = exits[:]
 	tm.triggers = triggers[:]
@@ -296,6 +316,7 @@ tilemap_destroy :: proc(tm: ^Tilemap) {
 	delete(tm.hellbot_spawns)
 	delete(tm.weelbot_spawns)
 	delete(tm.insect_spawns)
+	delete(tm.minibug_spawns)
 	delete(tm.npc_spawns)
 	for exit in tm.exits {
 		delete(exit.target)
@@ -575,6 +596,21 @@ xml_attr_f32 :: proc(doc: ^xml.Document, id: xml.Element_ID, key: string) -> f32
 	}
 	n, _ := strconv.parse_f64(val)
 	return f32(n)
+}
+
+// The wave an enemy object belongs to: its `wave_number` property, or 1 when the
+// property is missing or malformed (everything spawns up front).
+@(private = "file")
+object_wave :: proc(doc: ^xml.Document, obj_id: xml.Element_ID) -> int {
+	val, has := object_property(doc, obj_id, "wave_number")
+	if !has {
+		return 1
+	}
+	n, ok := strconv.parse_int(val)
+	if !ok || n < 1 {
+		return 1
+	}
+	return n
 }
 
 // Value of a Tiled custom `<property name=key value=...>` on an object, if present.

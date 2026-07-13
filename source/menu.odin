@@ -493,9 +493,14 @@ game_over_menu_update :: proc() {
 game_over_menu_activate :: proc(i: int) {
 	switch i {
 	case 0:
-		// Start the next run immediately: wipe progress and drop back into the base
-		// hub without leaving Playing (restart_game clears g.game_over via load_level).
-		restart_game()
+		// Start the next run immediately without leaving Playing (both paths clear
+		// g.game_over via load_level): resume at the banked checkpoint with progress
+		// intact, or wipe and drop back into the base hub when there isn't one.
+		if g.checkpoint_set {
+			checkpoint_respawn()
+		} else {
+			restart_game()
+		}
 	case 1:
 		// Abandon the run and return to the title; restart_game wipes progress and
 		// reloads the base so a later Play starts clean.

@@ -10,17 +10,21 @@ import rl "vendor:raylib"
 INSECT_FRAME :: 16
 INSECT_HITBOX_W :: 16
 INSECT_HITBOX_H :: 16
-INSECT_OFFSET_X :: 0 
-INSECT_OFFSET_Y :: 0
-
 INSECT_FLAP_FRAMES :: 8
 INSECT_FLAP_FPS :: 16.0
 
-// center the larger frame on the box 
 INSECT_DEATH_FRAME :: 32
 INSECT_DEATH_FRAMES :: 10
 INSECT_DEATH_FPS :: 15.0
-INSECT_DEATH_OFFSET :: (INSECT_DEATH_FRAME - INSECT_FRAME) / 2 // 8px: centers 32 on 16
+
+// The minibug: the flybot's little sibling -- identical AI, venom, and health,
+// just a smaller body on its own sheets (flap frames are the same 16px square,
+// the death burst is 20x28).
+MINIBUG_HITBOX_W :: 10
+MINIBUG_HITBOX_H :: 10
+MINIBUG_FLAP_FRAMES :: 4
+MINIBUG_DEATH_FRAME_W :: 20
+MINIBUG_DEATH_FRAME_H :: 28
 INSECT_SPEED :: 95.0 // peak flight speed, px/s
 INSECT_HOVER_HEIGHT :: 64.0 // how far above the player it tries to perch
 INSECT_ARRIVE_RADIUS :: 40.0 // within this of the hover point it slows to a hover
@@ -110,7 +114,15 @@ venom_splash_draw :: proc(pool: []Spark) {
 	}
 }
 
+// Body variants sharing the insect brain: the kind only picks the sheets and
+// the hitbox size.
+Insect_Kind :: enum {
+	Flybot,
+	Minibug,
+}
+
 Insect :: struct {
+	kind:          Insect_Kind,
 	box:           rl.Rectangle, // collision box, in world pixels
 	home:          rl.Vector2, // spawn center; idle insects bob around it
 	vel:           rl.Vector2,
@@ -123,6 +135,8 @@ Insect :: struct {
 	stun:          f32, // > 0 while flashbang-stunned: hover/attack AI frozen
 	poison_timer:  f32, // > 0 while the poison cocktail's DOT is ticking down
 	poison_tick:   f32, // counts down between poison damage ticks
+	wave:          int, // spawn wave; enemies past wave 1 start dormant (inactive)
+	spawn_fade:    f32, // > 0 while materializing in: sprite fades up under a shimmer
 	anim_time:     f32,
 	bob_phase:     f32, // advances each frame to drive the hover bob
 	hover_offset:  rl.Vector2, // per-insect scatter so a swarm fans out instead of stacking
@@ -139,6 +153,8 @@ Insect :: struct {
 Insect_Assets :: struct {
 	flap:         rl.Texture2D,
 	death:        rl.Texture2D,
+	mini_flap:    rl.Texture2D,
+	mini_death:   rl.Texture2D,
 	flash_shader: rl.Shader,
 	flash_loc:    i32, // location of the shader's `flash` uniform
 }
@@ -150,30 +166,40 @@ insect_assets_load :: proc() -> Insect_Assets {
 	return {
 		flap = rl.LoadTexture("assets/sprites/enemies/enemy_flybot.png"),
 		death = rl.LoadTexture("assets/sprites/enemies/enemy_flybot_death.png"),
+		mini_flap = rl.LoadTexture("assets/sprites/enemies/enemy_mini_bug.png"),
+		mini_death = rl.LoadTexture("assets/sprites/enemies/enemy_mini_bug_death.png"),
 		flash_shader = shader,
 		flash_loc = rl.GetShaderLocation(shader, "flash"),
 	}
 }
 
-insects_spawn :: proc(spawns: []rl.Vector2, allocator := context.allocator) -> []Insect {
-	ins := make([]Insect, len(spawns), allocator)
-	insects_reset(ins, spawns)
+// Both insect kinds live in the one slice: flybots first, then minibugs. Either
+// list may be empty.
+insects_spawn :: proc(flybots, minibugs: []Spawn_Point, allocator := context.allocator) -> []Insect {
+	ins := make([]Insect, len(flybots) + len(minibugs), allocator)
+	insects_reset(ins[:len(flybots)], flybots, .Flybot)
+	insects_reset(ins[len(flybots):], minibugs, .Minibug)
 	return ins
 }
 
 // (Re)initialize each insect at its spawn point: full health, idle, with a
 // desynced first shot so a swarm doesn't spit in lockstep. Used both on first
-// spawn and to restore the swarm when the level restarts.
-insects_reset :: proc(ins: []Insect, spawns: []rl.Vector2) {
+// spawn and to restore the swarm when the level restarts. Insects past wave 1 sit
+// dormant (inactive) until the game wakes their wave.
+insects_reset :: proc(ins: []Insect, spawns: []Spawn_Point, kind: Insect_Kind) {
+	w: f32 = kind == .Minibug ? MINIBUG_HITBOX_W : INSECT_HITBOX_W
+	h: f32 = kind == .Minibug ? MINIBUG_HITBOX_H : INSECT_HITBOX_H
 	for s, i in spawns {
 		if i >= len(ins) {
 			break
 		}
 		ins[i] = Insect {
+			kind          = kind,
 			// Spawn point is a Tiled "point": center the box on it (the insect flies).
-			box           = {s.x - INSECT_HITBOX_W / 2, s.y - INSECT_HITBOX_H / 2, INSECT_HITBOX_W, INSECT_HITBOX_H},
-			home          = s,
-			active        = true,
+			box           = {s.pos.x - w / 2, s.pos.y - h / 2, w, h},
+			home          = s.pos,
+			wave          = s.wave,
+			active        = s.wave <= 1,
 			hp            = INSECT_MAX_HP,
 			// Desync swarms so they don't all fire on the same frame.
 			fire_cooldown = f32(rl.GetRandomValue(0, 100)) / 100 * INSECT_ATTACK_COOLDOWN,
@@ -193,6 +219,8 @@ insects_reset :: proc(ins: []Insect, spawns: []rl.Vector2) {
 insects_destroy :: proc(ins: []Insect, assets: ^Insect_Assets) {
 	rl.UnloadTexture(assets.flap)
 	rl.UnloadTexture(assets.death)
+	rl.UnloadTexture(assets.mini_flap)
+	rl.UnloadTexture(assets.mini_death)
 	rl.UnloadShader(assets.flash_shader)
 	delete(ins)
 }
@@ -228,6 +256,7 @@ insect_update :: proc(it: ^Insect, target: rl.Vector2, tm: Tilemap, cam: rl.Came
 	}
 
 	it.flash = max(0, it.flash - dt / INSECT_FLASH_TIME)
+	it.spawn_fade = max(0, it.spawn_fade - dt)
 
 	// Stunned by a flashbang: freeze the hover/attack AI and hang in place; globs
 	// already spat keep flying until the daze wears off.
@@ -389,12 +418,27 @@ insects_draw :: proc(ins: []Insect, assets: Insect_Assets) {
 			continue
 		}
 
-		frame := int(it.anim_time * INSECT_FLAP_FPS) % INSECT_FLAP_FRAMES
+		// Both kinds flap on 16px-square frames; only the sheet and frame count
+		// differ. The frame centers on the box, which the minibug's is smaller than.
+		tex := assets.flap
+		frames := INSECT_FLAP_FRAMES
+		if it.kind == .Minibug {
+			tex = assets.mini_flap
+			frames = MINIBUG_FLAP_FRAMES
+		}
+		frame := int(it.anim_time * INSECT_FLAP_FPS) % frames
 		src := rl.Rectangle{f32(frame * INSECT_FRAME), 0, INSECT_FRAME, INSECT_FRAME}
 		if it.facing_left {
 			src.width = -INSECT_FRAME
 		}
-		dst := rl.Rectangle{it.box.x - INSECT_OFFSET_X, it.box.y - INSECT_OFFSET_Y, INSECT_FRAME, INSECT_FRAME}
+		dst := rl.Rectangle {
+			it.box.x - (INSECT_FRAME - it.box.width) / 2,
+			it.box.y - (INSECT_FRAME - it.box.height) / 2,
+			INSECT_FRAME,
+			INSECT_FRAME,
+		}
+
+		tint := spawn_fade_tint(it.spawn_fade)
 
 		// Route a flashing insect through the hit-flash shader; the uniform must be
 		// set per insect, and Begin/EndShaderMode flush the batch so values don't bleed.
@@ -402,13 +446,16 @@ insects_draw :: proc(ins: []Insect, assets: Insect_Assets) {
 			flash := it.flash
 			rl.SetShaderValue(assets.flash_shader, assets.flash_loc, &flash, .FLOAT)
 			rl.BeginShaderMode(assets.flash_shader)
-			rl.DrawTexturePro(assets.flap, src, dst, {}, 0, rl.WHITE)
+			rl.DrawTexturePro(tex, src, dst, {}, 0, tint)
 			rl.EndShaderMode()
 		} else if poison_overlay_begin(it.poison_timer) {
-			rl.DrawTexturePro(assets.flap, src, dst, {}, 0, rl.WHITE)
+			rl.DrawTexturePro(tex, src, dst, {}, 0, tint)
 			rl.EndShaderMode()
 		} else {
-			rl.DrawTexturePro(assets.flap, src, dst, {}, 0, rl.WHITE)
+			rl.DrawTexturePro(tex, src, dst, {}, 0, tint)
+		}
+		if it.spawn_fade > 0 {
+			spawn_shimmer_draw(dst, it.spawn_fade)
 		}
 
 		// A slim health bar floats above any insect that's hurt but still alive.
@@ -423,23 +470,29 @@ insects_draw :: proc(ins: []Insect, assets: Insect_Assets) {
 	}
 }
 
-// The death burst, on its own 32x32 sheet. The frame is double the body, so center
-// it on the 16x16 box -- offsetting by INSECT_DEATH_OFFSET on both axes -- and let
-// it bleed past the hitbox. No hit-flash shader: the burst is its own finished art.
+// The death burst, on its own per-kind sheet (32x32 flybot, 20x28 minibug). The
+// frame is bigger than the body, so center it on the box and let it bleed past
+// the hitbox. No hit-flash shader: the burst is its own finished art.
 @(private = "file")
 insect_draw_death :: proc(it: Insect, assets: Insect_Assets) {
+	tex := assets.death
+	fw, fh: f32 = INSECT_DEATH_FRAME, INSECT_DEATH_FRAME
+	if it.kind == .Minibug {
+		tex = assets.mini_death
+		fw, fh = MINIBUG_DEATH_FRAME_W, MINIBUG_DEATH_FRAME_H
+	}
 	frame := min(int(it.death_time * INSECT_DEATH_FPS), INSECT_DEATH_FRAMES - 1)
-	src := rl.Rectangle{f32(frame * INSECT_DEATH_FRAME), 0, INSECT_DEATH_FRAME, INSECT_DEATH_FRAME}
+	src := rl.Rectangle{f32(frame) * fw, 0, fw, fh}
 	if it.facing_left {
-		src.width = -INSECT_DEATH_FRAME
+		src.width = -fw
 	}
 	dst := rl.Rectangle {
-		it.box.x - INSECT_DEATH_OFFSET,
-		it.box.y - INSECT_DEATH_OFFSET,
-		INSECT_DEATH_FRAME,
-		INSECT_DEATH_FRAME,
+		it.box.x - (fw - it.box.width) / 2,
+		it.box.y - (fh - it.box.height) / 2,
+		fw,
+		fh,
 	}
-	rl.DrawTexturePro(assets.death, src, dst, {}, 0, rl.WHITE)
+	rl.DrawTexturePro(tex, src, dst, {}, 0, rl.WHITE)
 }
 
 // A venom glob: a hot core dot wrapped in a translucent glow, trailing a short
@@ -463,7 +516,8 @@ insect_draw_health :: proc(it: Insect) {
 	w: f32 = INSECT_FRAME
 	h: f32 = 2
 	x := it.box.x + it.box.width / 2 - w / 2
-	y := it.box.y - INSECT_OFFSET_Y - 3
+	// Float the bar just above the drawn frame, which centers on the box.
+	y := it.box.y - (INSECT_FRAME - it.box.height) / 2 - 3
 	frac := clamp(f32(it.hp) / INSECT_MAX_HP, 0, 1)
 	rl.DrawRectangleRec({x - 1, y - 1, w + 2, h + 2}, {0, 0, 0, 180})
 	rl.DrawRectangleRec({x, y, w * frac, h}, {220, 60, 40, 255})
