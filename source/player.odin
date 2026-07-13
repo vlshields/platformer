@@ -42,6 +42,20 @@ AURA_REGEN_RATE :: 25.0 // aura points restored per second once recharging
 AURA_REGEN_DELAY :: 2.0 // seconds of no damage before a partial aura recharges
 AURA_BROKEN_DELAY :: 4.0 // seconds before a fully-broken aura recharges
 
+// Melee: an enemy at point-blank sits inside a bolt's spawn point, so shots
+// whiff straight through it. When anything live is within the swing's reach and
+// fire is held or pressed, the trigger swaps to a two-hit knife swing instead
+// (cf. Metal Slug): the rifle is holstered for the animation and each
+// connecting slash bites every enemy in the zone. The sheet's frames are 48
+// wide rather than 32 -- the body sits in the usual columns, the extra 16px
+// reaching in front for the slash -- anchored between the player's feet.
+MELEE_DAMAGE :: 4 // per landed slash; a full swing lands two
+MELEE_HITS :: 2
+MELEE_HIT_FRAME_1 :: 1 // the horizontal slash
+MELEE_HIT_FRAME_2 :: 3 // the vertical follow-up
+MELEE_REACH :: 28.0 // swing reach in front of the feet-center, world px
+MELEE_BACK :: 2.0 // slight reach behind center so a dead-on overlap still counts
+
 // Dash: a brief horizontal burst that grants invulnerability for its whole
 // duration, then locks out behind a cooldown. The dash is flat -- gravity is
 // suspended while it runs -- so it reads as a clean lunge in air or on ground.
@@ -66,6 +80,7 @@ Anim_State :: enum {
 	Fall,
 	Land,
 	Dash,
+	Melee,
 }
 
 Animation :: struct {
@@ -160,6 +175,7 @@ Player :: struct {
 	venom_particles: [MAX_VENOM_PARTICLES]Spark, // green droplets from venom-bottle shatters
 	sparks:        [MAX_SPARKS]Spark,
 	crit_labels:   [MAX_CRIT_LABELS]Crit_Label, // floating "CRIT!" debug text from crits
+	melee_hits:    int, // slashes already landed this swing (of MELEE_HITS)
 	dash_timer:    f32, // > 0 while the dash burst is active
 	dash_cooldown: f32, // > 0 while the dash is locked out
 	dash_dir:      f32, // -1 or +1, the locked direction of the active dash
@@ -370,6 +386,7 @@ player_init :: proc(p: ^Player, spawn: rl.Vector2) {
 	// 8 frames played once across the dash burst: 8 / DASH_DURATION ~= 30.8 fps, so
 	// the clip lands on its final pose right as the burst ends.
 	p.anims[.Dash] = {rl.LoadTexture("assets/sprites/player/player_dash.png"), 8, 31, false}
+	p.anims[.Melee] = {rl.LoadTexture("assets/sprites/player/player_melee_attack.png"), 6, 14, false}
 	p.rifle = rl.LoadTexture("assets/sprites/player/player_rifle.png")
 	p.fireball_tex = rl.LoadTexture("assets/sprites/player/player_base_special_attack.png")
 	p.venom_tex = rl.LoadTexture("assets/sprites/player/player_poison_bomb_special.png")
@@ -396,6 +413,7 @@ player_reset :: proc(p: ^Player) {
 	p.venom_tick = 0
 	p.state = .Idle
 	p.jumps_left = MAX_JUMPS
+	p.melee_hits = 0
 	p.fire_timer = 0
 	p.gun_recoil = 0
 	p.dash_timer = 0
@@ -880,9 +898,29 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 	forward := p.facing_left ? f32(180) : 0
 	p.aim_angle = forward + (p.facing_left ? p.aim_vert : -p.aim_vert)
 
+	// An enemy inside the swing's reach swaps the trigger from rifle to knife:
+	// land any pending slashes of the running swing, then start a fresh one if
+	// fire is held with a target still at point-blank.
+	player_update_melee(p, hellbots, weelbots, insects, boss)
+	melee := player_melee_active(p^)
+	if !melee && !player_is_dashing(p^) && input_fire_down() && player_melee_target_near(p^, hellbots, weelbots, insects, boss) {
+		p.state = .Melee
+		p.anim_time = 0
+		p.melee_hits = 0
+		p.sniper_charge = 0 // the knife dumps any banked beam charge
+		rl.PlaySound(sfx.player_melee)
+		melee = true
+	}
+
 	// Shooting works anywhere -- standing, jumping, or falling. With the Sniper
-	// upgrade the trigger charges a piercing beam instead of autofiring.
-	if p.upgrades[.Sniper] {
+	// upgrade the trigger charges a piercing beam instead of autofiring. A melee
+	// swing owns the trigger for its duration.
+	if melee {
+		// The knife owns the trigger, but a fired beam keeps fading and any
+		// charge motes already in flight keep falling in.
+		p.beam_timer = max(0, p.beam_timer - dt)
+		player_age_sniper_motes(p, dt)
+	} else if p.upgrades[.Sniper] {
 		player_update_sniper(p, tm, hellbots, weelbots, insects, boss, dt)
 	} else if input_fire_down() && p.fire_timer <= 0 {
 		player_fire(p)
@@ -917,6 +955,121 @@ player_update_aim_and_fire :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot,
 	player_update_fireballs(p, tm, hellbots, weelbots, insects, boss, dt)
 	player_tick_enemy_poison(p, hellbots, weelbots, insects, boss, dt)
 	player_update_hol_orbs(p, dt)
+}
+
+// The swing's strike zone, anchored between the player's feet: from just behind
+// the feet-center out to MELEE_REACH in front, covering the collision box's full
+// height. Doubles as the proximity test that swaps the trigger from rifle to
+// knife, so a swing only starts when it would connect.
+@(private = "file")
+player_melee_box :: proc(p: Player) -> rl.Rectangle {
+	center := p.box.x + p.box.width / 2
+	x := p.facing_left ? center - MELEE_REACH : center - MELEE_BACK
+	return {x, p.box.y, MELEE_BACK + MELEE_REACH, p.box.height}
+}
+
+// Whether any live enemy is inside the swing's reach -- the "very near" test
+// that auto-swaps the trigger to the knife.
+@(private = "file")
+player_melee_target_near :: proc(p: Player, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss) -> bool {
+	box := player_melee_box(p)
+	for hb in hellbots {
+		if hb.active && hb.state != .Dead && rl.CheckCollisionRecs(box, hb.box) {
+			return true
+		}
+	}
+	for wb in weelbots {
+		if wb.active && wb.state != .Dead && rl.CheckCollisionRecs(box, wb.box) {
+			return true
+		}
+	}
+	for it in insects {
+		if it.active && rl.CheckCollisionRecs(box, it.box) {
+			return true
+		}
+	}
+	if boss_is_engaged(boss) {
+		for bug in boss.bugs {
+			if bug.active && rl.CheckCollisionRecs(box, bug.box) {
+				return true
+			}
+		}
+		if boss.active && rl.CheckCollisionRecs(box, boss.box) {
+			return true
+		}
+	}
+	return false
+}
+
+// Land the swing's pending slashes as the animation crosses their frames. The
+// loop (rather than an if) keeps a slow frame from skipping a slash outright.
+@(private = "file")
+player_update_melee :: proc(p: ^Player, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss) {
+	if p.state != .Melee {
+		return
+	}
+	frame := player_anim_frame(p^)
+	for p.melee_hits < MELEE_HITS {
+		next := p.melee_hits == 0 ? MELEE_HIT_FRAME_1 : MELEE_HIT_FRAME_2
+		if frame < next {
+			break
+		}
+		player_melee_strike(p, hellbots, weelbots, insects, boss)
+		p.melee_hits += 1
+	}
+}
+
+// One connecting slash: bite every live enemy inside the strike zone (a cleave,
+// unlike a bullet's single target -- the swing is the surrounded-player answer),
+// spraying sparks at each wound and shedding Hol on kills.
+@(private = "file")
+player_melee_strike :: proc(p: ^Player, hellbots: []Hellbot, weelbots: []Weelbot, insects: []Insect, boss: ^Boss) {
+	box := player_melee_box(p^)
+	swing := rl.Vector2{p.facing_left ? -1 : 1, 0}
+	for &hb in hellbots {
+		if !hb.active || hb.state == .Dead || !rl.CheckCollisionRecs(box, hb.box) {
+			continue
+		}
+		if hellbot_damage(&hb, MELEE_DAMAGE) {
+			spawn_hol_orbs(p, hellbot_center(hb))
+		}
+		spawn_impact_sparks(p, hellbot_center(hb), swing)
+	}
+	for &wb in weelbots {
+		if !wb.active || wb.state == .Dead || !rl.CheckCollisionRecs(box, wb.box) {
+			continue
+		}
+		if weelbot_damage(&wb, MELEE_DAMAGE) {
+			spawn_hol_orbs(p, weelbot_center(wb))
+		}
+		spawn_impact_sparks(p, weelbot_center(wb), swing)
+	}
+	for &it in insects {
+		if !it.active || !rl.CheckCollisionRecs(box, it.box) {
+			continue
+		}
+		if insect_damage(&it, MELEE_DAMAGE) {
+			spawn_hol_orbs(p, insect_center(it))
+		}
+		spawn_impact_sparks(p, insect_center(it), swing)
+	}
+	if boss_is_engaged(boss) {
+		for &bug in boss.bugs {
+			if !bug.active || !rl.CheckCollisionRecs(box, bug.box) {
+				continue
+			}
+			if healbug_damage(&bug, MELEE_DAMAGE) {
+				spawn_hol_orbs(p, healbug_center(bug))
+			}
+			spawn_impact_sparks(p, healbug_center(bug), swing)
+		}
+		if boss.active && rl.CheckCollisionRecs(box, boss.box) {
+			if boss_damage(boss, MELEE_DAMAGE) {
+				spawn_boss_bounty(p, boss_center(boss^))
+			}
+			spawn_impact_sparks(p, player_center(p^) + swing * MELEE_REACH * 0.7, swing)
+		}
+	}
 }
 
 // Launch a fireball from the muzzle along the current aim, reusing the first free
@@ -1439,6 +1592,11 @@ player_update_sniper :: proc(p: ^Player, tm: Tilemap, hellbots: []Hellbot, weelb
 		p.sniper_charge = 0
 	}
 
+	player_age_sniper_motes(p, dt)
+}
+
+@(private = "file")
+player_age_sniper_motes :: proc(p: ^Player, dt: f32) {
 	for &s in p.sniper_particles {
 		if s.life <= 0 {
 			continue
@@ -1924,15 +2082,19 @@ player_draw :: proc(p: Player) {
 	anim := p.anims[p.state]
 	frame := player_anim_frame(p)
 
-	src := rl.Rectangle{f32(frame * FRAME_SIZE), 0, FRAME_SIZE, FRAME_SIZE}
+	// Frames are square except the melee sheet's, which are wider: the body sits
+	// in the same columns as everywhere else, so the extra width is all slash and
+	// hangs off the facing side (shifting the top-left when mirrored).
+	fw := f32(anim.texture.width) / f32(anim.frames)
+	src := rl.Rectangle{f32(frame) * fw, 0, fw, FRAME_SIZE}
 	if p.facing_left {
-		src.width = -FRAME_SIZE
+		src.width = -fw
 	}
 	// Map the collision box back onto the full frame's top-left corner.
 	dst := rl.Rectangle {
-		p.box.x - HITBOX_OFFSET_X,
+		p.box.x - HITBOX_OFFSET_X - (p.facing_left ? fw - FRAME_SIZE : 0),
 		p.box.y - HITBOX_OFFSET_Y,
-		FRAME_SIZE,
+		fw,
 		FRAME_SIZE,
 	}
 	// While poisoned, route the body through the shared green poison shader so the
@@ -1945,20 +2107,24 @@ player_draw :: proc(p: Player) {
 
 	// Rifle overlay, rotated to the aim angle about its pivot. When facing left
 	// we flip the frame vertically (and mirror the pivot's row) so the gun stays
-	// upright instead of hanging upside down.
-	rsrc := rl.Rectangle{0, 0, FRAME_SIZE, p.facing_left ? -FRAME_SIZE : FRAME_SIZE}
-	rorigin := rl.Vector2 {
-		RIFLE_PIVOT_X,
-		p.facing_left ? FRAME_SIZE - RIFLE_PIVOT_Y : RIFLE_PIVOT_Y,
+	// upright instead of hanging upside down. Holstered while the knife is out
+	// (the melee frames draw the hands empty); the aim aid stays so the player
+	// doesn't lose their crosshair over the brief swing.
+	if !player_melee_active(p) {
+		rsrc := rl.Rectangle{0, 0, FRAME_SIZE, p.facing_left ? -FRAME_SIZE : FRAME_SIZE}
+		rorigin := rl.Vector2 {
+			RIFLE_PIVOT_X,
+			p.facing_left ? FRAME_SIZE - RIFLE_PIVOT_Y : RIFLE_PIVOT_Y,
+		}
+		// Recoil: shove the gun back along its barrel and tip the muzzle up. The climb
+		// flips sign with facing so the muzzle rises (not dips) on either side.
+		rad := math.to_radians(p.aim_angle)
+		back := rl.Vector2{math.cos(rad), math.sin(rad)} * (-GUN_RECOIL_KICK * p.gun_recoil)
+		climb := (p.facing_left ? GUN_RECOIL_ANGLE : -GUN_RECOIL_ANGLE) * p.gun_recoil
+		pivot := player_rifle_pivot(p)
+		rdst := rl.Rectangle{pivot.x + back.x, pivot.y + back.y, FRAME_SIZE, FRAME_SIZE}
+		rl.DrawTexturePro(p.rifle, rsrc, rdst, rorigin, p.aim_angle + climb, rl.WHITE)
 	}
-	// Recoil: shove the gun back along its barrel and tip the muzzle up. The climb
-	// flips sign with facing so the muzzle rises (not dips) on either side.
-	rad := math.to_radians(p.aim_angle)
-	back := rl.Vector2{math.cos(rad), math.sin(rad)} * (-GUN_RECOIL_KICK * p.gun_recoil)
-	climb := (p.facing_left ? GUN_RECOIL_ANGLE : -GUN_RECOIL_ANGLE) * p.gun_recoil
-	pivot := player_rifle_pivot(p)
-	rdst := rl.Rectangle{pivot.x + back.x, pivot.y + back.y, FRAME_SIZE, FRAME_SIZE}
-	rl.DrawTexturePro(p.rifle, rsrc, rdst, rorigin, p.aim_angle + climb, rl.WHITE)
 
 	player_draw_aim_aid(p)
 
@@ -2189,6 +2355,10 @@ player_pick_state :: proc(p: Player, hard_landing: bool, dashing: bool) -> Anim_
 	if dashing {
 		return .Dash
 	}
+	// A melee swing likewise plays out wherever it started (movement stays live).
+	if player_melee_active(p) {
+		return .Melee
+	}
 	if !p.on_ground {
 		return p.vel.y < 0 ? .Jump : .Fall
 	}
@@ -2210,6 +2380,16 @@ player_land_active :: proc(p: Player) -> bool {
 	}
 	land := p.anims[.Land]
 	return p.anim_time < f32(land.frames) / land.fps
+}
+
+// True while a melee swing is playing out -- the window in which the rifle is
+// holstered and the trigger can't fire or charge.
+player_melee_active :: proc(p: Player) -> bool {
+	if p.state != .Melee {
+		return false
+	}
+	anim := p.anims[.Melee]
+	return p.anim_time < f32(anim.frames) / anim.fps
 }
 
 @(private = "file")

@@ -12,6 +12,7 @@ Sounds :: struct {
 	player_jump:     rl.Sound, // jump / air-jump kicks off
 	player_fire:     rl.Sound, // primary rifle round fires
 	player_dash:     rl.Sound, // dash burst starts
+	player_melee:    rl.Sound, // point-blank knife swing starts
 	player_deflect:  rl.Sound, // a Daring Dash reflects a projectile
 	player_special:  rl.Sound, // base special (fireball) fires
 	player_poison:   rl.Sound, // Poison Cocktail venom bottle thrown
@@ -37,6 +38,7 @@ sound_init :: proc() {
 	sfx.player_jump = rl.LoadSound("assets/audio/sfx/player_jump.wav")
 	sfx.player_fire = rl.LoadSound("assets/audio/sfx/player_projectiles_main.wav")
 	sfx.player_dash = rl.LoadSound("assets/audio/sfx/player_dash.wav")
+	sfx.player_melee = rl.LoadSound("assets/audio/sfx/player_melee.wav")
 	sfx.player_deflect = rl.LoadSound("assets/audio/sfx/player_dash_deflect.wav")
 	sfx.player_special = rl.LoadSound("assets/audio/sfx/player_base_special.wav")
 	sfx.player_poison = rl.LoadSound("assets/audio/sfx/player_poision_bomb.wav")
@@ -62,6 +64,7 @@ sound_set_volume :: proc(v: f32) {
 	rl.SetSoundVolume(sfx.player_jump, v)
 	rl.SetSoundVolume(sfx.player_fire, v)
 	rl.SetSoundVolume(sfx.player_dash, v)
+	rl.SetSoundVolume(sfx.player_melee, v)
 	rl.SetSoundVolume(sfx.player_deflect, v)
 	rl.SetSoundVolume(sfx.player_special, v)
 	rl.SetSoundVolume(sfx.player_poison, v)
@@ -85,6 +88,7 @@ sound_shutdown :: proc() {
 	rl.UnloadSound(sfx.player_jump)
 	rl.UnloadSound(sfx.player_fire)
 	rl.UnloadSound(sfx.player_dash)
+	rl.UnloadSound(sfx.player_melee)
 	rl.UnloadSound(sfx.player_deflect)
 	rl.UnloadSound(sfx.player_special)
 	rl.UnloadSound(sfx.player_poison)
