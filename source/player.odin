@@ -195,30 +195,12 @@ Player :: struct {
 	beam_timer:    f32, // > 0 while the fired beam is still drawn
 }
 
-// Rifle overlay: pivot is on the frame's center column at the gun's centerline
-// (measured from the sprite's opaque pixels, which span y[20..24]). It sits
-// between the frame's mid-center (16,16) and bottom-center (16,32). The muzzle
-// is at the right edge of the opaque pixels, so the barrel reaches ~12px out.
 RIFLE_PIVOT_X :: 16
 RIFLE_PIVOT_Y :: 22
 RIFLE_BARREL_LEN :: 12
-// Aim arc, measured from straight-forward. Total sweep is 2*AIM_LIMIT, kept
-// just under 180 degrees so the gun never spins all the way around.
 AIM_LIMIT :: 85.0
-// How far off the vertical the aim must lean before it commits to a left/right
-// facing. Expressed as |horizontal| / |vertical|: tan(10deg) ~= 0.176, so within a
-// ~10deg cone of straight up/down a tiny horizontal wobble won't mirror the body.
 FACING_FLIP_TAN :: 0.176
-// Gamepad aim smoothing: how fast the held aim eases toward the stick direction,
-// per second (higher = snappier, lower = floatier). Easing instead of snapping
-// filters thumb jitter so a near-horizontal or near-vertical hold settles cleanly
-// instead of twitching, which makes aiming straight forward or up much easier.
-// Mouse aim stays 1:1 -- a lagging cursor would feel worse, not better.
-//
-// The rate scales with stick deflection: SOFT at the dead-zone edge, RATE at full
-// tilt. A grazed stick drifts the aim gently instead of whipping it at flick
-// speed, while a committed full push stays as responsive as before. RATE also
-// drives the ease-to-cardinal snap when the stick is released.
+
 AIM_SMOOTH_RATE :: 18.0
 AIM_SMOOTH_SOFT :: 5.0
 
@@ -227,14 +209,8 @@ BULLET_SPEED :: 460.0
 FIRE_COOLDOWN :: 0.14 // seconds between shots
 BOUNCE_MAX :: 2 // Bounce Around: ricochets a shot makes to nearby enemies
 
-// Sniper upgrade: the rifle stops autofiring; holding fire instead builds a
-// charge, and releasing looses an instant piercing beam along the aim -- but
-// only from a full charge; an early release dumps what was banked. The beam is
-// a hitscan ray marched in small steps so hits land in distance order: it bites
-// every enemy it crosses once, splashes on the first solid tile, and only the
-// boss is dense enough to stop it early.
 SNIPER_DAMAGE :: 16 // base damage per enemy pierced
-SNIPER_CHARGE_TIME :: 0.75 // seconds of held fire to loose a beam
+SNIPER_CHARGE_TIME :: 0.55 // seconds of held fire to loose a beam
 SNIPER_BEAM_RANGE :: 520.0 // max beam reach, world px
 SNIPER_BEAM_STEP :: 4.0 // ray-march step, under every enemy hitbox's size
 SNIPER_BEAM_STEPS :: int(SNIPER_BEAM_RANGE / SNIPER_BEAM_STEP)
@@ -243,8 +219,7 @@ SNIPER_MAX_HITS :: 24 // enemies one beam can pierce (skip-list capacity)
 SNIPER_SHAKE_MAG :: 2.5 // screenshake kick when the beam fires
 SNIPER_SHAKE_DUR :: 0.12
 
-// The fired beam draws as three additive layers -- a wide menacing red sheath
-// over a hot orange body over a white core -- all fading with beam_timer.
+
 SNIPER_BEAM_GLOW_W :: 7.0
 SNIPER_BEAM_MID_W :: 3.4
 SNIPER_BEAM_CORE_W :: 1.4
@@ -252,10 +227,6 @@ SNIPER_GLOW_COLOR :: rl.Color{255, 40, 40, 110}
 SNIPER_MID_COLOR :: rl.Color{255, 120, 90, 200}
 SNIPER_CORE_COLOR :: rl.Color{255, 245, 230, 255}
 
-// Charge-up effect (primitive particles, like every other effect here): red
-// motes spawn on a ring around the muzzle and fly straight inward, each timed
-// to die on arrival, so the charge reads as energy drawn into the barrel. A
-// dim tracer telegraphs the shot line and a muzzle glow swells with the charge.
 MAX_SNIPER_PARTICLES :: 48
 SNIPER_PARTICLE_INTERVAL :: 0.03 // seconds between motes while charging
 SNIPER_PARTICLE_RADIUS :: 18.0 // spawn ring radius around the muzzle
@@ -264,9 +235,6 @@ SNIPER_PARTICLE_SIZE :: 1.5 // mote radius, world px
 SNIPER_MOTE_COLOR :: rl.Color{255, 80, 60, 220}
 SNIPER_TRACER_COLOR :: rl.Color{255, 60, 50, 90} // alpha scaled by charge
 
-// Fireball special: a 16x16 flame sprite (4 frames) that flies along the aim,
-// cancels enemy projectiles it passes over, and detonates for FIREBALL_DAMAGE on
-// the first enemy or solid tile. The player carries a small stock of charges.
 FIREBALL_START_AMMO :: 6
 FIREBALL_DAMAGE :: 20
 MAX_FIREBALLS :: 4 // in-flight fireballs (stock is the real limit; this caps overlap)
@@ -400,8 +368,6 @@ player_init :: proc(p: ^Player, spawn: rl.Vector2) {
 	p.state = .Idle
 }
 
-// Restore the player to a clean starting state at the spawn point: full health,
-// no in-flight bullets/sparks/trail, all timers cleared. Used to (re)start a run.
 player_reset :: proc(p: ^Player) {
 	p.box = {p.spawn.x - HITBOX_W / 2, p.spawn.y - HITBOX_H, HITBOX_W, HITBOX_H}
 	p.vel = {}
@@ -428,8 +394,6 @@ player_reset :: proc(p: ^Player) {
 	p.sparks = {}
 	p.crit_labels = {}
 	p.afterimages = {}
-	// Banked Hol persists across a reset; only the in-flight motes (which point at
-	// the old world) are cleared.
 	p.hol_orbs = {}
 	p.flashbang_t = 0
 	p.sniper_charge = 0
@@ -438,10 +402,7 @@ player_reset :: proc(p: ^Player) {
 	p.beam_timer = 0
 }
 
-// Take a hit. Damage is ignored while invulnerable (e.g. mid-dash). The aura
-// shield soaks the blow first; only what spills past it bites into HP, which
-// clamps down to zero (the game-over check in update() acts on the death). Any
-// damage stalls the aura's recharge -- longer if this hit broke it outright.
+
 player_damage :: proc(p: ^Player, amount: int) {
 	if player_is_invulnerable(p^) {
 		return
