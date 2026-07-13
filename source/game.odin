@@ -121,6 +121,7 @@ Game :: struct {
 	choosing_upgrade:    bool,
 	upgrade_milestone:   int, // index of the next Hol milestone the player can cross
 	upgrades_pending:    int, // milestones crossed but not yet claimed
+	upgrade_offer_counts: [Upgrade]int, // times each has been offered this run; steers re-offers to the least shown
 	upgrade_choices:     [MAX_UPGRADE_CHOICES]Upgrade,
 	upgrade_n:           int, // number of valid entries in upgrade_choices
 	upgrade_sel:         int, // highlighted choice index
@@ -687,6 +688,7 @@ restart_game :: proc() {
 	g.player.upgrades = {}
 	g.upgrade_milestone = 0
 	g.upgrades_pending = 0
+	g.upgrade_offer_counts = {}
 	load_level("base")
 	// load_level carries HP across room transitions; a fresh run starts at full.
 	g.player.hp = player_max_hp(g.player)

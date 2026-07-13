@@ -1,16 +1,9 @@
-// Powerups: permanent upgrades the player earns at Hol milestones. Crossing a
-// milestone pauses the game and offers a choice of (up to) three upgrades drawn
-// from the pool the player doesn't already own; the pick is applied and kept for
-// the rest of the run. The pool grows over time -- add an Upgrade variant and its
-// Upgrade_Info entry, and the choice screen picks it up automatically.
+
 
 package game
 
 import rl "vendor:raylib"
 
-// Every upgrade in the pool. Used as an index into the player's `upgrades` set and
-// the `upgrade_info` table, so a new powerup is just a new variant here plus its
-// entry below (and wherever its effect is checked).
 Upgrade :: enum {
 	Daring_Dash,
 	Vitality,
@@ -23,8 +16,6 @@ Upgrade :: enum {
 	Sniper,
 }
 
-// Display copy for one upgrade. `desc` is drawn with raylib's multiline DrawText,
-// so embedded newlines hard-wrap it to fit the choice card.
 Upgrade_Info :: struct {
 	name: cstring,
 	desc: cstring,
@@ -69,9 +60,7 @@ upgrade_info := [Upgrade]Upgrade_Info {
 	},
 }
 
-// Mutually exclusive picks: owning either keeps the other out of the offer.
-// Sniper rewires the rifle away from autofired projectiles, so Bounce Around's
-// ricochet would have nothing to act on.
+// Mutually exclusive picks
 @(private = "file")
 upgrade_excluded :: proc(u: Upgrade, owned: [Upgrade]bool) -> bool {
 	#partial switch u {
@@ -83,22 +72,15 @@ upgrade_excluded :: proc(u: Upgrade, owned: [Upgrade]bool) -> bool {
 	return false
 }
 
-// Total Hol earned at which an upgrade is offered. Each threshold the player's
-// banked Hol crosses arms one offer; past the last one, no more are granted.
+
 UPGRADE_MILESTONES :: [?]int{40, 100, 210}
 
 MAX_UPGRADE_CHOICES :: 3
 
-// Choice-screen layout, in screen pixels.
 UPGRADE_CARD_W :: 240
 UPGRADE_CARD_H :: 300
 UPGRADE_CARD_GAP :: 28
 
-// Open the upgrade choice screen with up to three upgrades the player doesn't yet
-// own. The unowned pool is shuffled and the first few taken, so once the pool grows
-// past three the offer is a random draw rather than always the same lowest variants.
-// Freezes the world (see update()) until a pick is made. With nothing left to offer,
-// the prompt is simply dismissed without a screen.
 upgrade_choice_open :: proc() {
 	g.upgrades_pending -= 1
 
@@ -111,24 +93,33 @@ upgrade_choice_open :: proc() {
 		}
 	}
 
-	// Fisher-Yates shuffle so any unowned upgrade has an equal shot at the slots.
+	// Fisher-Yates shuffle, then a stable sort by how often each upgrade has been
+	// offered this run: the slots fill from the least-shown tier (shuffled within
+	// it), so a passed-over upgrade only returns once fresher ones run out.
 	for i := pool_n - 1; i > 0; i -= 1 {
 		j := int(rl.GetRandomValue(0, i32(i)))
 		pool[i], pool[j] = pool[j], pool[i]
+	}
+	for i in 1 ..< pool_n {
+		u := pool[i]
+		j := i
+		for j > 0 && g.upgrade_offer_counts[pool[j - 1]] > g.upgrade_offer_counts[u] {
+			pool[j] = pool[j - 1]
+			j -= 1
+		}
+		pool[j] = u
 	}
 
 	n := min(pool_n, MAX_UPGRADE_CHOICES)
 	for i in 0 ..< n {
 		g.upgrade_choices[i] = pool[i]
+		g.upgrade_offer_counts[pool[i]] += 1
 	}
 	g.upgrade_n = n
 	g.upgrade_sel = 0
 	g.choosing_upgrade = n > 0
 }
 
-// Drive the choice screen: move the highlight, or confirm a pick (which grants the
-// upgrade and resumes play). Number keys jump straight to a card; the mouse can
-// hover to highlight and click to confirm.
 upgrade_choice_update :: proc() {
 	// Mouse hover re-targets the highlight; a click on a card confirms it.
 	mouse := rl.GetMousePosition()
@@ -189,8 +180,7 @@ upgrade_card_rect :: proc(i: int) -> rl.Rectangle {
 	return {x0 + f32(i) * (UPGRADE_CARD_W + UPGRADE_CARD_GAP), y, UPGRADE_CARD_W, UPGRADE_CARD_H}
 }
 
-// Dim the frozen world and lay out the choice cards. The highlighted card gets a
-// brighter frame; each card shows its number key, name, and wrapped description.
+
 upgrade_choice_draw :: proc() {
 	w := rl.GetScreenWidth()
 	h := rl.GetScreenHeight()
@@ -213,7 +203,6 @@ upgrade_choice_draw :: proc() {
 		rl.DrawRectangleLinesEx(card, selected ? 3 : 2, border)
 
 		ix := i32(card.x) + 16
-		// Number-key hint pinned to the card's top-left.
 		rl.DrawText(rl.TextFormat("%d", i32(i + 1)), ix, i32(card.y) + 12, 22, {150, 170, 200, 255})
 
 		nsize: i32 = 22
@@ -228,6 +217,7 @@ upgrade_choice_draw :: proc() {
 	pw := rl.MeasureText(prompt, psize)
 	footer_y := i32(upgrade_card_rect(0).y + UPGRADE_CARD_H) + 20
 	rl.DrawText(prompt, w / 2 - pw / 2, footer_y, psize, {180, 195, 215, 255})
-
-	draw_cursor() // the OS cursor is hidden, so keep our reticle for mouse picks
+	
+    // the OS cursor is hidden, so keep our reticle for mouse picks
+	draw_cursor() 
 }
